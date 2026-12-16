@@ -358,9 +358,13 @@ function buildBlob(initialFlags) {
         let tnsAdsEnabled = ${initialFlags.ads};
         let tnsVodsEnabled = ${initialFlags.vods};
         function buildVodPlaylist() { return Promise.resolve(new Response('BY-PASSED-PLAYLIST', { status: 200 })); }
-        async function processM3U8(url, text) { return text.replace(/ADSEG\.ts/g, 'STRIPPED.ts'); }
+        async function processM3U8(url, text) {
+            StreamInfosByUrl[url] = { HasBlockedAdSegments: text.includes('ADSEG.ts') && !url.includes('leak') };
+            return text.replace(/ADSEG\.ts/g, 'STRIPPED.ts');
+        }
         ${extractHook('isVodAdHost')}
         ${extractHook('isTwitchAdProxyUrl')}
+        ${extractHook('removeAdSlotMarkers')}
         ${extractHook()}
         return {
             hookWorkerFetch,
@@ -382,10 +386,21 @@ async function testGates() {
         if (url.endsWith('.m3u8')) {
             const body = url.includes('cloudfront')
                 ? '#EXTM3U\n#EXTINF:2,\nseg-unmuted.ts\n'
-                : '#EXTM3U\n#EXTINF:2,\nADSEG.ts\n';
+                : '#EXTM3U\n#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-maf-ad",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-stitched-ad",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="ad3",CLASS="twitch-ad-quartile",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-16T00:00:00Z"\n#EXTINF:2,\nADSEG.ts\n';
             return Promise.resolve(new Response(body, { status: 200 }));
         }
         return Promise.resolve(new Response('nf', { status: 404 }));
+    };
+    const xhrOpened = [];
+    globalThis.XMLHttpRequest = class {
+        open(method, url) {
+            this.openedUrl = url;
+            xhrOpened.push(url);
+        }
+    };
+    const importedScripts = [];
+    globalThis.importScripts = function () {
+        importedScripts.push(Array.prototype.slice.call(arguments));
     };
     blob.hookWorkerFetch();
     const hookedFetch = globalThis.fetch;
@@ -400,16 +415,66 @@ async function testGates() {
     r = await hookedFetch('https://usher.ttvnw.net/vod/123.m3u8', {});
     assert(r.status === 403, 'réponse 403 d’origine (pas de bypass)');
 
-    console.log('  m3u8 live avec pubs, ads ON → stripping');
+    console.log('  m3u8 live avec pubs, ads ON → stripping + retrait des marqueurs');
     r = await hookedFetch('https://video-edge-xxx.hls.ttvnw.net/foo.m3u8', {});
     const txtOn = await r.text();
     assert(!txtOn.includes('ADSEG.ts') && txtOn.includes('STRIPPED.ts'), 'segments pubs strippés');
+    assert(!txtOn.includes('twitch-maf-ad'), 'marqueur twitch-maf-ad retiré du m3u8 servi');
+    assert(
+        !txtOn.includes('twitch-stitched-ad') && !txtOn.includes('twitch-ad-quartile'),
+        'marqueurs stitched/quartile retirés du m3u8 servi'
+    );
+    assert(txtOn.includes('CLASS="twitch-trigger"'), 'marqueur twitch-trigger conservé');
+    r = await hookedFetch('https://video-edge-xxx.hls.ttvnw.net/leak.m3u8', {});
+    const txtLeak = await r.text();
+    assert(!txtLeak.includes('twitch-maf-ad'), 'fuite : marqueur twitch-maf-ad retiré quand même');
+    assert(
+        txtLeak.includes('twitch-stitched-ad') && txtLeak.includes('twitch-ad-quartile'),
+        'fuite (segments non bloqués) : marqueurs stitched/quartile conservés'
+    );
+
+    console.log('  XHR / importScripts du worker : pubs bloquées');
+    const xhrAd = new XMLHttpRequest();
+    xhrAd.open('GET', 'https://edge.ads.twitch.tv/ads?bp=midroll');
+    assert(xhrAd.openedUrl === 'https://blocked-vod-ad.invalid/', 'worker XHR : pub CSAI redirigée vers .invalid');
+    const xhrOk = new XMLHttpRequest();
+    xhrOk.open('GET', 'https://gql.twitch.tv/gql');
+    assert(xhrOk.openedUrl === 'https://gql.twitch.tv/gql', 'worker XHR : requête normale inchangée');
+    XMLHttpRequest.prototype.open = function (method, url) {
+        this.openedUrl = url;
+    };
+    const xhrReinstalled = new XMLHttpRequest();
+    xhrReinstalled.open('GET', 'https://edge.ads.twitch.tv/ads?bp=midroll');
+    assert(
+        xhrReinstalled.openedUrl === 'https://blocked-vod-ad.invalid/',
+        'worker XHR : open remplacé par Twitch → ré-emballé (pub bloquée)'
+    );
+    const xhrReinstalledOk = new XMLHttpRequest();
+    xhrReinstalledOk.open('GET', 'https://gql.twitch.tv/gql');
+    assert(xhrReinstalledOk.openedUrl === 'https://gql.twitch.tv/gql', 'worker XHR : open remplacé → requête normale passe');
+    importedScripts.length = 0;
+    importScripts(
+        'https://edge.ads.twitch.tv/ads.js',
+        'https://assets.twitch.tv/worker.js',
+        'https://www.twitch.tv/r/ts/?s=1'
+    );
+    assert(
+        importedScripts.length === 1 &&
+            importedScripts[0].length === 1 &&
+            importedScripts[0][0] === 'https://assets.twitch.tv/worker.js',
+        'worker importScripts : scripts pubs filtrés, script normal conservé'
+    );
+    importedScripts.length = 0;
+    importScripts('https://edge.ads.twitch.tv/ads.js');
+    assert(importedScripts.length === 0, 'worker importScripts : aucun appel si tous les scripts sont pubs');
 
     console.log('  ads OFF (UpdateFeatureFlags) → m3u8 brut');
     blob.updateFlags({ adsEnabled: false, vodsEnabled: false });
     assert(blob.getFlags().ads === false, 'flag ads = false après updateFlags');
     r = await hookedFetch('https://video-edge-xxx.hls.ttvnw.net/foo.m3u8', {});
-    assert((await r.text()).includes('ADSEG.ts'), 'segments pubs conservés (pas de stripping)');
+    const txtOff = await r.text();
+    assert(txtOff.includes('ADSEG.ts'), 'segments pubs conservés (pas de stripping)');
+    assert(txtOff.includes('twitch-maf-ad'), 'marqueurs pubs conservés quand blocage OFF');
 
     console.log('  VODs ON : dé-mute cloudfront');
     blob.updateFlags({ adsEnabled: false, vodsEnabled: true });
@@ -471,6 +536,20 @@ async function testGates() {
     blob.updateFlags({ adsEnabled: false, vodsEnabled: false });
     r = await hookedFetch('https://edge.ads.twitch.tv/ads?bp=midroll', {});
     assert(r.status === 404, 'worker : pub CSAI non bloquée quand blocage pubs OFF');
+    const xhrOff = new XMLHttpRequest();
+    xhrOff.open('GET', 'https://edge.ads.twitch.tv/ads?bp=midroll');
+    assert(
+        xhrOff.openedUrl === 'https://edge.ads.twitch.tv/ads?bp=midroll',
+        'worker XHR : pub non bloquée quand blocage pubs OFF'
+    );
+    importedScripts.length = 0;
+    importScripts('https://edge.ads.twitch.tv/ads.js');
+    assert(
+        importedScripts.length === 1 && importedScripts[0][0] === 'https://edge.ads.twitch.tv/ads.js',
+        'worker importScripts : pub non filtrée quand blocage pubs OFF'
+    );
+    delete globalThis.XMLHttpRequest;
+    delete globalThis.importScripts;
 }
 
 // ─── Lancement ───

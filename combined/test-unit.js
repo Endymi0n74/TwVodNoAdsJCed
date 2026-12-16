@@ -677,7 +677,7 @@ function testVodAdsXhrGuard() {
 
 // ─── 9. Hook DOM : scripts et iframes pubs VOD ───
 function testVodAdsDom() {
-    console.log('\n▶ hookVodAdsDOM (scripts / iframes pubs VOD)');
+    console.log('\n▶ hookVodAdsDOM (scripts / iframes pubs : src, insertion, innerHTML, MutationObserver)');
     const funcs = ['isVodAdHost', 'isTwitchAdProxyUrl', 'shouldBlockVodAdRequest', 'hookVodAdsDOM']
         .map((name) => extractFunction(SCRIPT_SRC, name))
         .join('\n');
@@ -692,8 +692,55 @@ function testVodAdsDom() {
             const refreshStatsPanel = () => {};
             const console = { log: () => {} };
             const window = { location: { pathname: ${JSON.stringify(pathname)}, hostname: ${JSON.stringify(hostname)}, search: ${JSON.stringify(search || '')}, href: 'https://' + ${JSON.stringify(hostname)} + ${JSON.stringify(pathname)} + ${JSON.stringify(search || '')} } };
+            function FakeNode() {}
+            FakeNode.prototype.nodeType = 1;
+            FakeNode.prototype.appendChild = function (node) { this.children = this.children || []; this.children.push(node); return node; };
+            FakeNode.prototype.insertBefore = function (node) { this.children = this.children || []; this.children.push(node); return node; };
+            FakeNode.prototype.replaceChild = function (node, old) { this.children = this.children || []; this.children.push(node); return old; };
+            FakeNode.prototype.append = function () { this.children = this.children || []; for (let i = 0; i < arguments.length; i++) this.children.push(arguments[i]); };
+            FakeNode.prototype.prepend = FakeNode.prototype.append;
+            FakeNode.prototype.before = FakeNode.prototype.append;
+            FakeNode.prototype.after = FakeNode.prototype.append;
+            FakeNode.prototype.replaceWith = FakeNode.prototype.append;
+            FakeNode.prototype.replaceChildren = function () { this.children = Array.prototype.slice.call(arguments); };
             function FakeElement() {}
+            FakeElement.prototype = Object.create(FakeNode.prototype);
+            FakeElement.prototype.constructor = FakeElement;
             FakeElement.prototype.setAttribute = function (name, value) { this['attr_' + name] = value; return value; };
+            FakeElement.prototype.getAttribute = function (name) { return this['attr_' + name] !== undefined ? this['attr_' + name] : null; };
+            FakeElement.prototype.setAttributeNS = function (ns, name, value) { this['attr_' + name] = value; return value; };
+            FakeElement.prototype.setAttributeNode = function (attr) { this['attr_' + attr.name] = attr.value; return attr; };
+            FakeElement.prototype.setAttributeNodeNS = FakeElement.prototype.setAttributeNode;
+            FakeElement.prototype.insertAdjacentHTML = function (pos, html) { this._adjacent = html; };
+            FakeElement.prototype.insertAdjacentElement = function (pos, el) { this.children = this.children || []; this.children.push(el); return el; };
+            FakeElement.prototype.querySelectorAll = function (sel) {
+                this._qsCalls = (this._qsCalls || 0) + 1;
+                const wanted = String(sel).split(',').map((s) => s.trim().toLowerCase());
+                const out = [];
+                const walk = (n) => {
+                    const kids = n.children || [];
+                    for (let i = 0; i < kids.length; i++) {
+                        const k = kids[i];
+                        const tag = k && k.tagName ? String(k.tagName).toLowerCase() : '';
+                        if (wanted.indexOf(tag) !== -1) out.push(k);
+                        walk(k);
+                    }
+                };
+                walk(this);
+                return out;
+            };
+            Object.defineProperty(FakeElement.prototype, 'innerHTML', {
+                configurable: true,
+                enumerable: true,
+                get() { return this._innerHTML || ''; },
+                set(v) { this._innerHTML = v; }
+            });
+            Object.defineProperty(FakeElement.prototype, 'outerHTML', {
+                configurable: true,
+                enumerable: true,
+                get() { return this._outerHTML || ''; },
+                set(v) { this._outerHTML = v; }
+            });
             function FakeScript() {}
             FakeScript.prototype = Object.create(FakeElement.prototype);
             Object.defineProperty(FakeScript.prototype, 'src', {
@@ -710,12 +757,35 @@ function testVodAdsDom() {
                 get() { return this._src; },
                 set(v) { this._src = v; }
             });
+            function FakeRange() {}
+            FakeRange.prototype.createContextualFragment = function (html) { return { html: html }; };
+            function FakeCharacterData() {}
+            FakeCharacterData.prototype = Object.create(FakeNode.prototype);
+            FakeCharacterData.prototype.before = function (node) { this.children = this.children || []; this.children.push(node); };
+            let observerCallback = null;
+            let observerTarget = null;
+            function MutationObserver(cb) { observerCallback = cb; }
+            MutationObserver.prototype.observe = function (target, opts) { observerTarget = target; };
+            const written = [];
+            const document = {
+                documentElement: {},
+                write: function () { written.push(Array.prototype.slice.call(arguments)); },
+                writeln: function () { written.push(Array.prototype.slice.call(arguments)); }
+            };
+            window.Node = FakeNode;
             window.Element = FakeElement;
             window.HTMLScriptElement = FakeScript;
             window.HTMLIFrameElement = FakeIFrame;
+            window.Range = FakeRange;
+            window.CharacterData = FakeCharacterData;
             ${funcs}
             hookVodAdsDOM();
-            return { window, FakeScript, FakeIFrame, FakeElement, stats, hookVodAdsDOM };
+            return {
+                window, FakeNode, FakeElement, FakeScript, FakeIFrame, FakeRange, FakeCharacterData, stats, hookVodAdsDOM, document, written,
+                setAdsEnabled: (v) => { tnsAdsEnabled = v; },
+                triggerMutation: (nodes) => { if (observerCallback) observerCallback([{ addedNodes: nodes }]); },
+                getObserverTarget: () => observerTarget
+            };
         `;
         return new Function(sandboxCode)();
     }
@@ -765,6 +835,203 @@ function testVodAdsDom() {
     liveEdge.src = 'https://edge.ads.twitch.tv/ads?bp=midroll';
     assert(liveEdge.src === 'https://blocked-vod-ad.invalid/', 'DOM page live : iframe edge.ads bloqué');
     assert(live.stats.vodAdsBlocked === 0, 'DOM page live : compteur VOD non incrémenté');
+
+    // Insertion DOM : appendChild / append / insertBefore / replaceChild
+    const parent = Object.create(vod.FakeElement.prototype);
+    parent.tagName = 'DIV';
+    const appendedIframe = new vod.FakeIFrame();
+    appendedIframe.tagName = 'IFRAME';
+    appendedIframe.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=2';
+    parent.appendChild(appendedIframe);
+    assert(
+        appendedIframe.attr_src === 'https://blocked-vod-ad.invalid/',
+        'DOM appendChild : iframe Amazon neutralisé avant insertion'
+    );
+    const appendedScript = new vod.FakeScript();
+    appendedScript.tagName = 'SCRIPT';
+    appendedScript.attr_src = 'https://www.twitch.tv/r/ts/?s=append';
+    parent.append(appendedScript);
+    assert(
+        appendedScript.attr_src === 'https://blocked-vod-ad.invalid/',
+        'DOM append : script /r/ts neutralisé avant insertion'
+    );
+    const container = Object.create(vod.FakeElement.prototype);
+    container.tagName = 'DIV';
+    const childScript = new vod.FakeScript();
+    childScript.tagName = 'SCRIPT';
+    childScript.attr_src = 'https://www.twitch.tv/r/ts/?s=child';
+    container.children = [childScript];
+    parent.insertBefore(container, null);
+    assert(
+        childScript.attr_src === 'https://blocked-vod-ad.invalid/',
+        'DOM insertBefore : script /r/ts dans un sous-arbre neutralisé'
+    );
+    const normalAppended = new vod.FakeScript();
+    normalAppended.tagName = 'SCRIPT';
+    normalAppended.attr_src = 'https://assets.twitch.tv/app.js';
+    parent.appendChild(normalAppended);
+    assert(normalAppended.attr_src === 'https://assets.twitch.tv/app.js', 'DOM appendChild : script normal inchangé');
+    const leafScript = new vod.FakeScript();
+    leafScript.tagName = 'SCRIPT';
+    leafScript.attr_src = 'https://www.twitch.tv/r/ts/?s=leaf';
+    parent.appendChild(leafScript);
+    assert(
+        leafScript.attr_src === 'https://blocked-vod-ad.invalid/' && !leafScript._qsCalls,
+        'DOM appendChild : nœud feuille neutralisé sans querySelectorAll'
+    );
+    const methodCases = [
+        ['replaceChild', () => { const el = new vod.FakeScript(); el.tagName = 'SCRIPT'; el.attr_src = 'https://www.twitch.tv/r/ts/?s=replaceChild'; parent.replaceChild(el, null); return el; }],
+        ['prepend', () => { const el = new vod.FakeIFrame(); el.tagName = 'IFRAME'; el.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=prepend'; parent.prepend(el); return el; }],
+        ['before', () => { const el = new vod.FakeScript(); el.tagName = 'SCRIPT'; el.attr_src = 'https://www.twitch.tv/r/ts/?s=before'; parent.before(el); return el; }],
+        ['after', () => { const el = new vod.FakeIFrame(); el.tagName = 'IFRAME'; el.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=after'; parent.after(el); return el; }],
+        ['replaceWith', () => { const el = new vod.FakeScript(); el.tagName = 'SCRIPT'; el.attr_src = 'https://www.twitch.tv/r/ts/?s=replaceWith'; parent.replaceWith(el); return el; }],
+        ['replaceChildren', () => { const el = new vod.FakeIFrame(); el.tagName = 'IFRAME'; el.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=replaceChildren'; parent.replaceChildren(el); return el; }]
+    ];
+    for (const [methodName, run] of methodCases) {
+        const el = run();
+        assert(el.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM ' + methodName + ' : pub neutralisée avant insertion');
+    }
+    const cd = new vod.FakeCharacterData();
+    const cdScript = new vod.FakeScript();
+    cdScript.tagName = 'SCRIPT';
+    cdScript.attr_src = 'https://www.twitch.tv/r/ts/?s=chardata';
+    cd.before(cdScript);
+    assert(cdScript.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM CharacterData.before : script /r/ts neutralisé');
+
+    // HTML injecté : innerHTML / outerHTML / insertAdjacentHTML / Range / document.write
+    const countBeforeHtml = vod.stats.vodAdsBlocked;
+    const htmlDiv = Object.create(vod.FakeElement.prototype);
+    htmlDiv.tagName = 'DIV';
+    htmlDiv.innerHTML =
+        '<div><iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=3"></iframe><script src="https://www.twitch.tv/r/ts/?s=html"></script><script src="https://assets.twitch.tv/app.js"></script></div>';
+    assert(
+        htmlDiv._innerHTML.includes('https://blocked-vod-ad.invalid/') &&
+            !htmlDiv._innerHTML.includes('amazon-adsystem') &&
+            !htmlDiv._innerHTML.includes('/r/ts/'),
+        'DOM innerHTML : iframe Amazon + script /r/ts réécrits avant parsing'
+    );
+    assert(htmlDiv._innerHTML.includes('https://assets.twitch.tv/app.js'), 'DOM innerHTML : script normal conservé');
+    assert(
+        vod.stats.vodAdsBlocked === countBeforeHtml,
+        'DOM innerHTML détaché : pas de compteur incrémenté (HTML inerte)'
+    );
+    const connectedDiv = Object.create(vod.FakeElement.prototype);
+    connectedDiv.tagName = 'DIV';
+    connectedDiv.isConnected = true;
+    connectedDiv.innerHTML = '<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=conn"></iframe>';
+    assert(
+        connectedDiv._innerHTML.includes('https://blocked-vod-ad.invalid/') &&
+            vod.stats.vodAdsBlocked === countBeforeHtml + 1,
+        'DOM innerHTML connecté : iframe réécrit + compteur incrémenté'
+    );
+    const inlineHtml =
+        '<script>var s = "<iframe src=\\"https://aax-eu.amazon-adsystem.com/s/iu3\\"></iframe>";</script>' +
+        '<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=inline"></iframe>';
+    const inlineDiv = Object.create(vod.FakeElement.prototype);
+    inlineDiv.tagName = 'DIV';
+    inlineDiv.innerHTML = inlineHtml;
+    assert(
+        inlineDiv._innerHTML.includes('var s = "<iframe src=\\"https://aax-eu.amazon-adsystem.com/s/iu3\\"></iframe>"'),
+        'DOM innerHTML : texte inline <script> non réécrit'
+    );
+    assert(
+        inlineDiv._innerHTML.includes('<iframe src="https://blocked-vod-ad.invalid/"></iframe>'),
+        'DOM innerHTML : iframe hors script réécrit'
+    );
+    const trusted = { __trusted: true, toString() { return '<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3"></iframe>'; } };
+    const trustedDiv = Object.create(vod.FakeElement.prototype);
+    trustedDiv.tagName = 'DIV';
+    trustedDiv.innerHTML = trusted;
+    assert(trustedDiv._innerHTML === trusted, 'DOM innerHTML : TrustedHTML (non-string) passé inchangé');
+    htmlDiv.insertAdjacentHTML(
+        'beforeend',
+        '<iframe src="https://edge.ads.twitch.tv/ads?bp=midroll"></iframe>'
+    );
+    assert(
+        htmlDiv._adjacent.includes('https://blocked-vod-ad.invalid/') && !htmlDiv._adjacent.includes('edge.ads'),
+        'DOM insertAdjacentHTML : iframe edge.ads réécrit'
+    );
+    const outerDiv = Object.create(vod.FakeElement.prototype);
+    outerDiv.tagName = 'DIV';
+    outerDiv.outerHTML = '<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=8"></iframe>';
+    assert(
+        outerDiv._outerHTML.includes('https://blocked-vod-ad.invalid/') && !outerDiv._outerHTML.includes('amazon-adsystem'),
+        'DOM outerHTML : iframe Amazon réécrit'
+    );
+    const range = new vod.FakeRange();
+    const frag = range.createContextualFragment('<script src="https://www.twitch.tv/r/ts/?s=range"></script>');
+    assert(
+        frag.html.includes('https://blocked-vod-ad.invalid/') && !frag.html.includes('/r/ts/'),
+        'DOM createContextualFragment : script /r/ts réécrit'
+    );
+    vod.document.write('<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=4"></iframe>');
+    assert(
+        vod.written.length === 1 &&
+            vod.written[0][0].includes('https://blocked-vod-ad.invalid/') &&
+            !vod.written[0][0].includes('amazon-adsystem'),
+        'DOM document.write : iframe Amazon réécrit'
+    );
+    vod.document.writeln('<script src="https://www.twitch.tv/r/ts/?s=writeln"></script>');
+    assert(
+        vod.written.length === 2 &&
+            vod.written[1][0].includes('https://blocked-vod-ad.invalid/') &&
+            !vod.written[1][0].includes('/r/ts/'),
+        'DOM document.writeln : script /r/ts réécrit'
+    );
+
+    // Attributs : setAttributeNS / setAttributeNode / insertAdjacentElement
+    const nsIframe = new vod.FakeIFrame();
+    nsIframe.tagName = 'IFRAME';
+    nsIframe.setAttributeNS(null, 'src', 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=5');
+    assert(nsIframe.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM setAttributeNS : iframe Amazon bloqué');
+    const nodeIframe = new vod.FakeIFrame();
+    nodeIframe.tagName = 'IFRAME';
+    const srcAttr = { name: 'src', value: 'https://www.twitch.tv/r/ts/?s=node' };
+    nodeIframe.setAttributeNode(srcAttr);
+    assert(nodeIframe.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM setAttributeNode : script /r/ts bloqué');
+    const nodeNsIframe = new vod.FakeIFrame();
+    nodeNsIframe.tagName = 'IFRAME';
+    const srcNsAttr = { name: 'src', value: 'https://www.twitch.tv/r/ts/?s=node-ns' };
+    nodeNsIframe.setAttributeNodeNS(srcNsAttr);
+    assert(nodeNsIframe.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM setAttributeNodeNS : script /r/ts bloqué');
+    const adjIframe = new vod.FakeIFrame();
+    adjIframe.tagName = 'IFRAME';
+    adjIframe.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=6';
+    htmlDiv.insertAdjacentElement('beforeend', adjIframe);
+    assert(
+        adjIframe.attr_src === 'https://blocked-vod-ad.invalid/',
+        'DOM insertAdjacentElement : iframe Amazon neutralisé'
+    );
+
+    // Filet de sécurité : MutationObserver
+    assert(vod.getObserverTarget() !== null, 'DOM MutationObserver : observateur installé');
+    const mutIframe = new vod.FakeIFrame();
+    mutIframe.tagName = 'IFRAME';
+    mutIframe.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=7';
+    const mutScript = new vod.FakeScript();
+    mutScript.tagName = 'SCRIPT';
+    mutScript.attr_src = 'https://www.twitch.tv/r/ts/?s=mut';
+    vod.triggerMutation([mutIframe, mutScript]);
+    assert(
+        mutIframe.attr_src === 'https://blocked-vod-ad.invalid/' &&
+            mutScript.attr_src === 'https://blocked-vod-ad.invalid/',
+        'DOM MutationObserver : iframe Amazon + script /r/ts ajoutés neutralisés'
+    );
+
+    // Toggle pubs OFF : aucun filtrage
+    vod.setAdsEnabled(false);
+    const offIframe = new vod.FakeIFrame();
+    offIframe.tagName = 'IFRAME';
+    offIframe.attr_src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=9';
+    parent.appendChild(offIframe);
+    assert(
+        offIframe.attr_src === 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=9',
+        'DOM blocage OFF : appendChild ne modifie pas l’iframe pub'
+    );
+    const offDiv = Object.create(vod.FakeElement.prototype);
+    offDiv.tagName = 'DIV';
+    offDiv.innerHTML = '<iframe src="https://aax-eu.amazon-adsystem.com/s/iu3?cs=10"></iframe>';
+    assert(offDiv._innerHTML.includes('amazon-adsystem'), 'DOM blocage OFF : innerHTML inchangé');
 }
 
 // ─── 10. Compteur pubs live : seulement les pubs réellement bloquées ───
@@ -1005,6 +1272,7 @@ function testWorkerAdBlockWiring() {
         function stripAdSegments() {}
         function getStreamUrlForResolution() {}
         function processM3U8() {}
+        function removeAdSlotMarkers() {}
         function hookWorkerFetch() {}
         function isVodAdHost() {}
         function isTwitchAdProxyUrl() {}
@@ -1060,6 +1328,202 @@ function testWorkerAdBlockWiring() {
     );
 }
 
+// ─── 12. removeAdSlotMarkers (marqueurs pubs Twitch dans le m3u8) ───
+function testRemoveAdSlotMarkers() {
+    console.log('\n▶ removeAdSlotMarkers (marqueurs pubs Twitch)');
+    const src = extractFunction(SCRIPT_SRC, 'removeAdSlotMarkers');
+    const removeAdSlotMarkers = new Function(src + '\nreturn removeAdSlotMarkers;')();
+    const media = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-maf-ad",START-DATE="2026-12-16T00:00:00Z",DURATION=10.0',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-stitched-ad",START-DATE="2026-12-16T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="ad3",CLASS="twitch-ad-quartile",START-DATE="2026-12-16T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-16T00:00:00Z"',
+        '#EXTINF:2.000,live',
+        'seg1.ts',
+        '#EXTINF:2.000,live',
+        'seg2.ts',
+        ''
+    ].join('\n');
+    const mafOnly = removeAdSlotMarkers(media, false);
+    assert(!mafOnly.includes('twitch-maf-ad'), 'média (includeStitched=false) : ligne twitch-maf-ad retirée');
+    assert(
+        mafOnly.includes('twitch-stitched-ad') && mafOnly.includes('twitch-ad-quartile'),
+        'média (includeStitched=false) : marqueurs stitched/quartile conservés'
+    );
+    const out = removeAdSlotMarkers(media, true);
+    assert(!out.includes('twitch-maf-ad'), 'média : ligne twitch-maf-ad retirée');
+    assert(
+        !out.includes('twitch-stitched-ad') && !out.includes('twitch-ad-quartile'),
+        'média (includeStitched=true) : marqueurs stitched/quartile retirés'
+    );
+    assert(out.includes('CLASS="twitch-trigger"'), 'média : DATERANGE non pub conservée');
+    assert(
+        out.includes('#EXTINF:2.000,live\nseg1.ts') && out.includes('#EXTINF:2.000,live\nseg2.ts'),
+        'média : segments conservés'
+    );
+    assert(!out.includes('\n\n'), 'média : aucune ligne vide ajoutée');
+    const crlf = '#EXTM3U\r\n#EXT-X-DATERANGE:ID="a",CLASS="twitch-maf-ad"\r\n#EXTINF:2,live\r\nseg.ts\r\n';
+    const outCrlf = removeAdSlotMarkers(crlf);
+    assert(
+        !outCrlf.includes('twitch-maf-ad') && outCrlf.includes('#EXTINF:2,live\r\nseg.ts'),
+        'CRLF : marqueur retiré, segments intacts'
+    );
+    const master =
+        '#EXTM3U\n#EXT-X-DATERANGE:ID="a",CLASS="twitch-maf-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nstream.m3u8\n';
+    assert(removeAdSlotMarkers(master) === master, 'master playlist : inchangée');
+    const clean = '#EXTM3U\n#EXTINF:2,live\nseg.ts\n';
+    assert(removeAdSlotMarkers(clean) === clean, 'playlist propre : inchangée');
+    assert(removeAdSlotMarkers(null) === null, 'entrée non-string : retournée telle quelle');
+}
+
+// ─── 13. hideTwitchAdOverlays (UI pub Twitch + vidéos pubs autonomes) ───
+function testHideTwitchAdOverlays() {
+    console.log('\n▶ hideTwitchAdOverlays (UI pub Twitch + vidéos pubs autonomes)');
+    const funcs = ['isStandaloneAdVideoSrc', 'isStandaloneAdVideoLabel', 'hideTwitchAdOverlays']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    function makeStyle() {
+        return {
+            display: '',
+            props: {},
+            setProperty(name, value, priority) {
+                this.props[name] = { value, priority };
+                if (name === 'display') this.display = value;
+            },
+            removeProperty(name) {
+                delete this.props[name];
+                if (name === 'display') this.display = '';
+            }
+        };
+    }
+    function makeEl(opts) {
+        opts = opts || {};
+        return {
+            style: makeStyle(),
+            dataset: {},
+            textContent: opts.textContent || '',
+            muted: !!opts.muted,
+            paused: opts.paused !== undefined ? opts.paused : true,
+            pausedCalls: 0,
+            pause() {
+                this.pausedCalls++;
+                this.paused = true;
+            },
+            _attrs: opts.attrs || {},
+            getAttribute(name) {
+                return this._attrs[name] !== undefined ? this._attrs[name] : null;
+            },
+            currentSrc: opts.currentSrc || ''
+        };
+    }
+    const sda = makeEl();
+    const label = makeEl();
+    const countdown = makeEl();
+    const banner = makeEl();
+    const adOverlay = makeEl({ textContent: 'Bytell2 fait une pause publicitaire ; restez pour soutenir le stream !' });
+    const normalOverlay = makeEl({ textContent: 'Paramètres du lecteur' });
+    const primaryVideo = makeEl({ currentSrc: 'blob:https://www.twitch.tv/abc' });
+    const amazonAdVideo = makeEl({ currentSrc: 'https://abc.media-amazon.com/ad.mp4', paused: false });
+    const labeledAdVideo = makeEl({
+        currentSrc: 'https://cdn.example/ad.mp4',
+        attrs: { 'aria-label': 'Video advertisement' },
+        paused: false,
+        muted: true
+    });
+    const normalVideo = makeEl({ currentSrc: 'https://video-weaver.ttvnw.net/v1/playlist/live.m3u8' });
+    const emptyLabeledVideo = makeEl({ currentSrc: '', attrs: { 'aria-label': 'Video advertisement' } });
+    const bySelector = {
+        '[data-test-selector="sda-wrapper"]': [sda],
+        '[data-a-target="video-ad-label"]': [label],
+        '[data-a-target="video-ad-countdown"]': [countdown],
+        '[data-test-selector="ad-banner-default-id"]': [banner],
+        '[data-a-target="ax-overlay"]': [adOverlay, normalOverlay]
+    };
+    const videos = [primaryVideo, amazonAdVideo, labeledAdVideo, normalVideo, emptyLabeledVideo];
+    const sandboxCode = `
+        let tnsAdsEnabled = true;
+        let isActivelyStrippingAds = false;
+        let playerForMonitoringBuffering = { player: { getHTMLVideoElement: () => primaryVideo } };
+        const document = {
+            location: { href: 'https://www.twitch.tv/bytell2' },
+            querySelectorAll: (sel) => bySelector[sel] || [],
+            getElementsByTagName: (tag) => (tag === 'video' ? videos : [])
+        };
+        ${funcs}
+        return {
+            hideTwitchAdOverlays,
+            isStandaloneAdVideoSrc,
+            isStandaloneAdVideoLabel,
+            setAdsEnabled: (v) => { tnsAdsEnabled = v; },
+            setStripping: (v) => { isActivelyStrippingAds = v; }
+        };
+    `;
+    const env = new Function('bySelector', 'videos', 'primaryVideo', sandboxCode)(bySelector, videos, primaryVideo);
+
+    assert(env.isStandaloneAdVideoSrc('blob:https://www.twitch.tv/x') === false, 'src blob: → pas une pub autonome');
+    assert(env.isStandaloneAdVideoSrc('https://foo.media-amazon.com/ad.mp4') === true, 'src media-amazon.com → pub autonome');
+    assert(env.isStandaloneAdVideoSrc('https://media-amazon.com/ad.mp4') === true, 'src media-amazon.com racine → pub autonome');
+    assert(env.isStandaloneAdVideoSrc('https://notmedia-amazon.com/ad.mp4') === false, 'hôte usurpé → pas une pub');
+    assert(env.isStandaloneAdVideoSrc('https://video-weaver.ttvnw.net/x') === false, 'CDN Twitch → pas une pub');
+    assert(env.isStandaloneAdVideoLabel({ getAttribute: () => 'Video advertisement' }) === true, 'aria-label « Video advertisement »');
+    assert(env.isStandaloneAdVideoLabel({ getAttribute: () => 'This advertisement is playing' }) === true, 'aria-label « This advertisement… »');
+    assert(env.isStandaloneAdVideoLabel({ getAttribute: () => 'Publicité' }) === true, 'aria-label « Publicité »');
+    assert(env.isStandaloneAdVideoLabel({ getAttribute: () => 'Live video' }) === false, 'aria-label normal → pas une pub');
+    assert(env.isStandaloneAdVideoLabel({}) === false, 'sans aria-label → pas une pub');
+
+    env.hideTwitchAdOverlays();
+    assert(sda.style.display === 'none' && sda.style.props.display.priority === 'important', 'SDA wrapper masqué');
+    assert(label.style.display === 'none' && countdown.style.display === 'none', 'étiquette + compte à rebours pubs masqués');
+    assert(banner.style.display === 'none', 'bandeau pub par défaut masqué');
+    assert(adOverlay.style.display === 'none', 'carte « pause publicitaire » (ax-overlay) masquée');
+    assert(normalOverlay.style.display === '', 'ax-overlay non pub laissée visible');
+    assert(primaryVideo.style.display === '', 'vidéo principale (blob:) jamais masquée');
+    assert(
+        amazonAdVideo.style.display === 'none' &&
+            amazonAdVideo.muted === true &&
+            amazonAdVideo.paused === true &&
+            amazonAdVideo.pausedCalls === 1 &&
+            amazonAdVideo.dataset.tnsAdHidden === '1' &&
+            amazonAdVideo.dataset.tnsAdPrevMuted === '0',
+        'vidéo pub media-amazon.com masquée, mute + pause, état mémorisé'
+    );
+    assert(
+        labeledAdVideo.style.display === 'none' &&
+            labeledAdVideo.muted === true &&
+            labeledAdVideo.paused === true &&
+            labeledAdVideo.dataset.tnsAdPrevMuted === '1',
+        'vidéo pub aria-label masquée, mute + pause, état mute mémorisé'
+    );
+    assert(normalVideo.style.display === '' && !normalVideo.dataset.tnsAdHidden, 'vidéo normale non masquée');
+    assert(
+        emptyLabeledVideo.style.display === '' && !emptyLabeledVideo.dataset.tnsAdHidden,
+        'vidéo sans src (chargement) jamais masquée même avec aria-label pub'
+    );
+
+    amazonAdVideo.currentSrc = 'https://video-weaver.ttvnw.net/v1/playlist/live.m3u8';
+    env.hideTwitchAdOverlays();
+    assert(
+        amazonAdVideo.style.display === '' &&
+            amazonAdVideo.muted === false &&
+            amazonAdVideo.dataset.tnsAdHidden === undefined &&
+            amazonAdVideo.dataset.tnsAdPrevMuted === undefined,
+        'vidéo recyclée : style + mute restaurés, marqueurs retirés'
+    );
+    assert(labeledAdVideo.style.display === 'none', 'vidéo pub encore pub : reste masquée');
+
+    sda.style.display = '';
+    env.setAdsEnabled(false);
+    env.hideTwitchAdOverlays();
+    assert(sda.style.display === '', 'blocage pubs OFF : aucune UI masquée');
+    env.setAdsEnabled(true);
+    normalOverlay.textContent = '';
+    env.setStripping(true);
+    env.hideTwitchAdOverlays();
+    assert(normalOverlay.style.display === 'none', 'stripping actif : ax-overlay masquée');
+}
+
 // ─── Lancement ───
 (async function main() {
     testStatsPanel();
@@ -1068,6 +1532,8 @@ function testWorkerAdBlockWiring() {
     testVodAdsDom();
     testAdBlockedCounter();
     testWorkerAdBlockWiring();
+    testRemoveAdSlotMarkers();
+    testHideTwitchAdOverlays();
     await testHookFetch();
     await testVodAdHooks();
     await testProcessM3U8AdBlockedFlag();

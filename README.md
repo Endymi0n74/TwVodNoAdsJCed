@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.10-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.1.11-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 **🇫🇷 Français** · [🇬🇧 English](README.en.md)
 
@@ -12,7 +12,7 @@ Basé sur [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSol
 
 ## ✨ Fonctionnalités
 
-- **Blocage des pubs** — hook du Worker Twitch (méthode vaft) : récupère un stream propre, supprime les segments pub si nécessaire, corrige le buffering. Pour les pubs côté client (CSAI, hors m3u8) — VODs et lives (`twitch-maf-ad`) — le script bloque `edge.ads.twitch.tv` / `ads.twitch.tv`, `amazon-adsystem.com` et le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts `twitch.tv/r/ts`, requêtes `tungsten`) sur toutes les pages Twitch via `fetch` (page et worker), XHR (hook réinstallé si Twitch le remplace) et les éléments `<script>` / `<iframe>`
+- **Blocage des pubs** — hook du Worker Twitch (méthode vaft) : récupère un stream propre, supprime les segments pub si nécessaire, retire les marqueurs pub du m3u8 servi (`twitch-maf-ad`, et `twitch-stitched-ad` / `twitch-ad-quartile` quand les segments pub sont réellement bloqués), corrige le buffering. Pour les pubs côté client (CSAI, hors m3u8) — VODs et lives (`twitch-maf-ad`) — le script bloque `edge.ads.twitch.tv` / `ads.twitch.tv`, `amazon-adsystem.com` et le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts `twitch.tv/r/ts`, requêtes `tungsten`) sur toutes les pages Twitch via `fetch` (page et worker), XHR (page, worker, hook réinstallé si Twitch le remplace), `importScripts` du worker et les éléments `<script>` / `<iframe>` (y compris insérés via `appendChild`, `innerHTML` ou `MutationObserver`). L'UI pub Twitch (bandeau, compte à rebours, carte `ax-overlay`, `sda-wrapper`) et les `<video>` pubs autonomes (`media-amazon.com` / aria-label pub) sont masquées pendant le blocage
 - **VODs sub-only** — bypass usher : quand `usher.ttvnw.net/vod/` renvoie un **403** (VOD réservée aux abonnés), le script construit un playlist CDN direct à partir des métadonnées GQL (`seekPreviewsURL`) → la vidéo se lance
 - **Dé-mute des VODs** — réécriture `-unmuted` → `-muted` dans les playlists cloudfront (récupère les segments avec le son d'origine)
 - **Boutons dans le header Twitch** — `📊 Stats` (panneau déroulant avec les compteurs) et `⏻ ON/OFF` (activation/désactivation du script)

@@ -7,7 +7,8 @@
          IsAdStrippingEnabled, SkipPlayerReloadOnHevc, AlwaysReloadPlayerOnAd,
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
          ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
-         stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl */
+         stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl,
+         removeAdSlotMarkers */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -218,6 +219,7 @@ function hookWindowWorker() {
                 ${processM3U8.toString()}
                 ${isVodAdHost.toString()}
                 ${isTwitchAdProxyUrl.toString()}
+                ${removeAdSlotMarkers.toString()}
                 ${hookWorkerFetch.toString()}
                 ${declareOptions.toString()}
                 ${getAccessToken.toString()}

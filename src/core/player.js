@@ -1,5 +1,5 @@
 /* globals document, console, Date, localStorage, localStorageHookFailed,
-         tnsAdsEnabled, PlayerBufferingFix, PlayerBufferingDelay,
+         URL, tnsAdsEnabled, PlayerBufferingFix, PlayerBufferingDelay,
          PlayerBufferingSameStateCount, PlayerBufferingMinRepeatDelay,
          PlayerBufferingDangerZone, PlayerBufferingDoPlayerReload,
          PlayerBufferingPrerollCheckEnabled, PlayerBufferingPrerollCheckOffset,
@@ -161,6 +161,8 @@ window.reloadTwitchPlayer = () => {
  * @returns {void}
  */
 function updateAdblockBanner(data) {
+    isActivelyStrippingAds = data.isStrippingAdSegments;
+    hideTwitchAdOverlays();
     const playerRootDiv = document.querySelector('.video-player');
     if (playerRootDiv != null) {
         let adBlockDiv = null;
@@ -175,7 +177,6 @@ function updateAdblockBanner(data) {
             playerRootDiv.appendChild(adBlockDiv);
         }
         if (adBlockDiv != null) {
-            isActivelyStrippingAds = data.isStrippingAdSegments;
             adBlockDiv.P.textContent =
                 'Blocking' +
                 (data.isMidroll ? ' midroll' : '') +
@@ -184,6 +185,123 @@ function updateAdblockBanner(data) {
             adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
         }
     }
+}
+
+/**
+ * Indique si une URL de vidéo correspond à une pub vidéo autonome Twitch
+ * (CDN Amazon Ads). Les vidéos du player principal utilisent des URLs blob:
+ * et ne sont jamais concernées.
+ *
+ * @param {string} src - URL de la vidéo
+ * @returns {boolean} true si l'URL pointe vers le CDN pub Amazon
+ */
+function isStandaloneAdVideoSrc(src) {
+    if (!src || src.indexOf('blob:') === 0) return false;
+    try {
+        const host = new URL(src, document.location.href).hostname.toLowerCase();
+        return host === 'media-amazon.com' || host.endsWith('.media-amazon.com');
+    } catch (err) {
+        return false;
+    }
+}
+
+/**
+ * Indique si une vidéo est une pub séparée d'après son libellé accessible
+ * (ex. « Video advertisement », « This advertisement »).
+ *
+ * @param {Element} video - Élément <video>
+ * @returns {boolean} true si le libellé désigne une pub
+ */
+function isStandaloneAdVideoLabel(video) {
+    const label = ((video && video.getAttribute && video.getAttribute('aria-label')) || '').trim().toLowerCase();
+    return (
+        label === 'video advertisement' ||
+        label.indexOf('this advertisement') === 0 ||
+        label.indexOf('publicité') === 0 ||
+        label.indexOf('annonce publicitaire') === 0
+    );
+}
+
+/**
+ * Masque l'UI publicitaire de Twitch et les vidéos pubs autonomes pendant que
+ * le blocage des pubs est actif.
+ *
+ * - Bandeau/étiquette de pub, compte à rebours, carte « pause publicitaire »
+ *   (ax-overlay), wrapper SDA ;
+ * - <video> pubs séparées (CDN media-amazon.com ou aria-label pub), sans
+ *   toucher aux vidéos blob: du player principal ;
+ * - les vidéos recyclées par Twitch sont restaurées quand elles ne sont plus pubs.
+ *
+ * Appelée à chaque tick de monitorPlayerBuffering (600 ms) et à chaque
+ * UpdateAdBlockBanner. Adapté de vaft (ryanbr/TwitchAdSolutions).
+ *
+ * @returns {void}
+ */
+function hideTwitchAdOverlays() {
+    if (!tnsAdsEnabled) return;
+    try {
+        const adUiSelectors = [
+            '[data-test-selector="sda-wrapper"]',
+            '[data-a-target="video-ad-label"]',
+            '[data-a-target="video-ad-countdown"]',
+            '[data-test-selector="ad-banner-default-id"]'
+        ];
+        for (let i = 0; i < adUiSelectors.length; i++) {
+            const els = document.querySelectorAll(adUiSelectors[i]);
+            for (let j = 0; j < els.length; j++) {
+                if (els[j].style && els[j].style.display !== 'none') {
+                    els[j].style.setProperty('display', 'none', 'important');
+                }
+            }
+        }
+        const overlays = document.querySelectorAll('[data-a-target="ax-overlay"]');
+        for (let i = 0; i < overlays.length; i++) {
+            const el = overlays[i];
+            const txt = ((el.textContent || '').replace(/\s+/g, ' ').trim() || '').slice(0, 240);
+            if (isActivelyStrippingAds || /publicit|ad break|stick around|taking an ad|après la pub/i.test(txt)) {
+                if (el.style) el.style.setProperty('display', 'none', 'important');
+            }
+        }
+        const primaryVideo =
+            (playerForMonitoringBuffering &&
+                playerForMonitoringBuffering.player &&
+                typeof playerForMonitoringBuffering.player.getHTMLVideoElement === 'function' &&
+                playerForMonitoringBuffering.player.getHTMLVideoElement()) ||
+            null;
+        const videos = document.getElementsByTagName('video');
+        for (let i = 0; i < videos.length; i++) {
+            const vid = videos[i];
+            const src = vid.currentSrc || (vid.getAttribute && vid.getAttribute('src')) || '';
+            const isAd =
+                vid !== primaryVideo &&
+                (isStandaloneAdVideoSrc(src) || (isStandaloneAdVideoLabel(vid) && !!src && src.indexOf('blob:') !== 0));
+            if (isAd) {
+                if (vid.dataset && vid.dataset.tnsAdHidden !== '1') {
+                    vid.dataset.tnsAdHidden = '1';
+                    vid.dataset.tnsAdPrevMuted = vid.muted ? '1' : '0';
+                    vid.dataset.tnsAdPrevDisplay = (vid.style && vid.style.display) || '';
+                }
+                if (vid.style) vid.style.setProperty('display', 'none', 'important');
+                try {
+                    vid.muted = true;
+                    if (!vid.paused) vid.pause();
+                } catch (err) {}
+            } else if (vid.dataset && vid.dataset.tnsAdHidden === '1') {
+                delete vid.dataset.tnsAdHidden;
+                if (vid.style) {
+                    vid.style.removeProperty('display');
+                    if (vid.dataset.tnsAdPrevDisplay) {
+                        vid.style.display = vid.dataset.tnsAdPrevDisplay;
+                    }
+                }
+                delete vid.dataset.tnsAdPrevDisplay;
+                try {
+                    vid.muted = vid.dataset.tnsAdPrevMuted === '1';
+                } catch (err) {}
+                delete vid.dataset.tnsAdPrevMuted;
+            }
+        }
+    } catch (err) {}
 }
 
 /**
@@ -199,6 +317,7 @@ function monitorPlayerBuffering() {
     if (!tnsAdsEnabled) {
         return;
     }
+    hideTwitchAdOverlays();
     if (playerForMonitoringBuffering) {
         try {
             const player = playerForMonitoringBuffering.player;

@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.10-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.1.11-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 [🇫🇷 Français](README.md) · **🇬🇧 English**
 
@@ -12,7 +12,7 @@ Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolu
 
 ## ✨ Features
 
-- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, fixes buffering. For client-side ads (CSAI, outside the m3u8) — VODs and live streams (`twitch-maf-ad`) — the script blocks `edge.ads.twitch.tv` / `ads.twitch.tv`, `amazon-adsystem.com` and the Amazon/Tungsten circuit (iframe `aax-eu.amazon-adsystem.com`, `twitch.tv/r/ts` scripts, `tungsten` requests) on every Twitch page through `fetch` (page and worker), XHR (hook reinstalled if Twitch replaces it) and `<script>` / `<iframe>` elements
+- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, strips ad markers from the served m3u8 (`twitch-maf-ad`, and `twitch-stitched-ad` / `twitch-ad-quartile` when ad segments are actually blocked), fixes buffering. For client-side ads (CSAI, outside the m3u8) — VODs and live streams (`twitch-maf-ad`) — the script blocks `edge.ads.twitch.tv` / `ads.twitch.tv`, `amazon-adsystem.com` and the Amazon/Tungsten circuit (iframe `aax-eu.amazon-adsystem.com`, `twitch.tv/r/ts` scripts, `tungsten` requests) on every Twitch page through `fetch` (page and worker), XHR (page, worker, hook reinstalled if Twitch replaces it), worker `importScripts` and `<script>` / `<iframe>` elements (including those inserted through `appendChild`, `innerHTML` or `MutationObserver`). Twitch's ad UI (label, countdown, `ax-overlay` card, `sda-wrapper`) and standalone ad `<video>` elements (`media-amazon.com` / ad aria-label) are hidden while blocking
 - **Sub-only VODs** — usher bypass: when `usher.ttvnw.net/vod/` returns a **403** (VOD reserved for subscribers), the script builds a direct CDN playlist from the GQL metadata (`seekPreviewsURL`) → the video starts playing
 - **Un-muting VODs** — rewriting `-unmuted` → `-muted` in the cloudfront playlists (gets the segments with the original audio)
 - **Buttons in the Twitch header** — `📊 Stats` (drop-down panel with the counters) and `⏻ ON/OFF` (enable/disable the script)

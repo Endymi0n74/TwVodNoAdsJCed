@@ -5,7 +5,8 @@
          PlayerReloadMinimalRequestsPlayerIndex, BackupPlayerTypes, FallbackPlayerType,
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
-         SimulatedAdsDepth, URL, Request, isVodAdHost, isTwitchAdProxyUrl */
+         SimulatedAdsDepth, URL, Request, XMLHttpRequest, importScripts, isVodAdHost,
+         isTwitchAdProxyUrl, removeAdSlotMarkers */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -33,21 +34,29 @@
 function hookWorkerFetch() {
     console.log('hookWorkerFetch (vaft)');
     const realFetch = fetch;
+    // Pubs CSAI (VOD et live) demandées depuis le worker : edge.ads.twitch.tv,
+    // amazon-adsystem.com, Tungsten, scripts proxy /r/ts/. Accepte string, URL ou Request.
+    const getAdCheckUrl = function (url) {
+        if (typeof url === 'string') return url.trimEnd();
+        if (typeof URL !== 'undefined' && url instanceof URL) return url.href;
+        if (typeof Request !== 'undefined' && url instanceof Request) return url.url;
+        return '';
+    };
+    const isBlockedAdUrl = function (url) {
+        if (!tnsAdsEnabled) return false;
+        const adCheckUrl = getAdCheckUrl(url);
+        if (!adCheckUrl) return false;
+        try {
+            const parsedUrl = new URL(adCheckUrl, 'https://www.twitch.tv/');
+            const host = parsedUrl.hostname.toLowerCase();
+            return isVodAdHost(host) || isTwitchAdProxyUrl(host, parsedUrl.pathname);
+        } catch (err) {
+            return false;
+        }
+    };
     fetch = async function (url, options) {
-        // Pubs CSAI (VOD et live) demandées depuis le worker : edge.ads.twitch.tv,
-        // amazon-adsystem.com, Tungsten, scripts proxy /r/ts/. Accepte string, URL ou Request.
-        let adCheckUrl = '';
-        if (typeof url === 'string') adCheckUrl = url.trimEnd();
-        else if (typeof URL !== 'undefined' && url instanceof URL) adCheckUrl = url.href;
-        else if (typeof Request !== 'undefined' && url instanceof Request) adCheckUrl = url.url;
-        if (tnsAdsEnabled && adCheckUrl) {
-            try {
-                const parsedUrl = new URL(adCheckUrl);
-                const host = parsedUrl.hostname.toLowerCase();
-                if (isVodAdHost(host) || isTwitchAdProxyUrl(host, parsedUrl.pathname)) {
-                    return Promise.reject(new TypeError('Failed to fetch'));
-                }
-            } catch (err) {}
+        if (isBlockedAdUrl(url)) {
+            return Promise.reject(new TypeError('Failed to fetch'));
         }
         if (typeof url === 'string') {
             if (AdSegmentCache.has(url)) {
@@ -104,10 +113,18 @@ function hookWorkerFetch() {
                                 // the original-audio versions exist as '-muted' — swap to unmute VODs
                                 m3u8Text = m3u8Text.replace(/-unmuted/g, '-muted');
                             }
-                            // Pubs désactivées : on renvoie le m3u8 brut, sans stripping
-                            resolve(
-                                new Response(tnsAdsEnabled ? await processM3U8(url, m3u8Text, realFetch) : m3u8Text)
-                            );
+                            // Pubs désactivées : on renvoie le m3u8 brut, sans stripping.
+                            // Pubs activées : stripping puis retrait des marqueurs de pub.
+                            // twitch-maf-ad est toujours retiré ; stitched/quartile
+                            // seulement si des segments pub ont réellement été bloqués.
+                            if (tnsAdsEnabled) {
+                                const processedM3U8 = await processM3U8(url, m3u8Text, realFetch);
+                                const processedInfo = StreamInfosByUrl[url];
+                                const includeStitched = !!(processedInfo && processedInfo.HasBlockedAdSegments);
+                                resolve(new Response(removeAdSlotMarkers(processedM3U8, includeStitched)));
+                            } else {
+                                resolve(new Response(m3u8Text));
+                            }
                         } else {
                             resolve(response);
                         }
@@ -289,4 +306,52 @@ function hookWorkerFetch() {
         }
         return realFetch.apply(this, arguments);
     };
+    // Pubs CSAI demandées en XHR depuis le worker : redirigées vers un hôte .invalid.
+    // Garde accesseur : si Twitch remplace XMLHttpRequest.prototype.open, le
+    // nouveau open est ré-emballé automatiquement.
+    if (
+        typeof XMLHttpRequest !== 'undefined' &&
+        XMLHttpRequest.prototype &&
+        typeof XMLHttpRequest.prototype.open === 'function'
+    ) {
+        const wrapXhrOpen = function (realOpen) {
+            return function (method, url) {
+                if (isBlockedAdUrl(url)) {
+                    const args = Array.prototype.slice.call(arguments);
+                    args[1] = 'https://blocked-vod-ad.invalid/';
+                    return realOpen.apply(this, args);
+                }
+                return realOpen.apply(this, arguments);
+            };
+        };
+        let currentXhrOpen = wrapXhrOpen(XMLHttpRequest.prototype.open);
+        try {
+            Object.defineProperty(XMLHttpRequest.prototype, 'open', {
+                configurable: true,
+                enumerable: true,
+                get: function () {
+                    return currentXhrOpen;
+                },
+                set: function (fn) {
+                    currentXhrOpen = typeof fn === 'function' ? wrapXhrOpen(fn) : fn;
+                }
+            });
+        } catch (err) {
+            XMLHttpRequest.prototype.open = currentXhrOpen;
+        }
+    }
+    // Scripts pubs chargés dans le worker via importScripts : filtrés
+    if (typeof importScripts === 'function') {
+        const realImportScripts = importScripts;
+        importScripts = function () {
+            const kept = [];
+            for (let i = 0; i < arguments.length; i++) {
+                if (!isBlockedAdUrl(arguments[i])) {
+                    kept.push(arguments[i]);
+                }
+            }
+            if (kept.length === 0) return;
+            return realImportScripts.apply(this, kept);
+        };
+    }
 }

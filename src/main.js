@@ -5,6 +5,13 @@
          applyFeatureFlag, toggleStatsPanel, PlayerBufferingFix, ourTwitchAdSolutionsVersion */
 
 /**
+ * Version affichée du userscript (alignée avec @version dans build.js et
+ * package.json). Sert aux logs de démarrage / diagnostic.
+ * @type {string}
+ */
+const ourScriptVersion = '1.1.11';
+
+/**
  * Détection de conflit avec une autre version du script.
  *
  * Si un autre userscript avec une version >= notre version est déjà actif,
@@ -179,7 +186,7 @@ function onContentLoaded() {
 // Assemblage final (équivalent du corps du userscript monolithique)
 // =====================================================================
 
-console.log('[TwVodNoAdsJCed] Démarrage du script (v' + ourTwitchAdSolutionsVersion + ')');
+console.log('[TwVodNoAdsJCed] Démarrage du script (v' + ourScriptVersion + ')');
 
 declareOptions(window);
 console.log('[TwVodNoAdsJCed] declareOptions OK');

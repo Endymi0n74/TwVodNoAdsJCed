@@ -66,6 +66,54 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
 }
 
 /**
+ * Retire d'un playlist média les marqueurs publicitaires Twitch.
+ *
+ * Twitch signale ses coupures pubs dans le m3u8 par des lignes
+ * `#EXT-X-DATERANGE` :
+ * - `CLASS="twitch-maf-ad"` : slot pub côté client (CSAI) — c'est lui qui
+ *   déclenche l'UI pub du player (« Publicité (0:XX) », bandeau, réduction du
+ *   stream) et la requête `edge.ads.twitch.tv`, même quand la requête est
+ *   bloquée par ailleurs ;
+ * - `CLASS="twitch-stitched-ad"` / `CLASS="twitch-ad-quartile"` : marqueurs
+ *   des pubs SSAI dont les segments sont déjà blanchis par stripAdSegments.
+ *   Ces deux marqueurs ne sont retirés que si `includeStitched` est true
+ *   (segments pub réellement bloqués), pour ne pas masquer l'UI pub d'une
+ *   coupure qui fuitirait encore.
+ *
+ * Les retirer du playlist servi au player empêche Twitch d'afficher son UI pub
+ * et de traiter le slot comme une coupure publicitaire. Les playlists master
+ * (sans #EXTINF) et les playlists sans marqueur sont retournées telles quelles.
+ *
+ * @param {string} textStr - Contenu du playlist m3u8
+ * @param {boolean} [includeStitched=false] - Retire aussi stitched-ad / ad-quartile
+ * @returns {string} Playlist sans marqueurs de pub Twitch
+ */
+function removeAdSlotMarkers(textStr, includeStitched) {
+    if (typeof textStr !== 'string') return textStr;
+    const hasMafAd = textStr.includes('twitch-maf-ad');
+    const hasStitchedAd =
+        !!includeStitched && (textStr.includes('twitch-stitched-ad') || textStr.includes('twitch-ad-quartile'));
+    if (!hasMafAd && !hasStitchedAd) {
+        return textStr;
+    }
+    if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) {
+        return textStr;
+    }
+    return textStr.replace(/^#EXT-X-DATERANGE:[^\r\n]*(?:\r?\n|$)/gm, function (line) {
+        if (line.includes('CLASS="twitch-maf-ad"')) {
+            return '';
+        }
+        if (
+            includeStitched &&
+            (line.includes('CLASS="twitch-stitched-ad"') || line.includes('CLASS="twitch-ad-quartile"'))
+        ) {
+            return '';
+        }
+        return line;
+    });
+}
+
+/**
  * Trouve l'URL du stream pour une résolution donnée dans un playlist d'encodages.
  *
  * @param {string} encodingsM3u8 - Contenu du playlist d'encodages m3u8
