@@ -35,3 +35,6 @@ jobs:
 
       - name: Run unit tests (stripAdSegments, parseAttributes, hookFetch)
         run: node combined/test-unit.js
+
+      - name: Test release notes extraction
+        run: node scripts/extract-release-notes.test.js

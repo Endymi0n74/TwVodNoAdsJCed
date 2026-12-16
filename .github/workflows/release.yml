@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -46,10 +48,19 @@ jobs:
           node combined/test-buildVodPlaylist.js
           node combined/test-unit.js
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          TAG=${GITHUB_REF_NAME#v}
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          echo "Tag: ${GITHUB_REF_NAME} · tag précédent: ${PREV_TAG:-aucun}"
+          node scripts/extract-release-notes.js "$TAG" CHANGELOG.md "$PREV_TAG" "$GITHUB_REPOSITORY" > release-notes.md
+          echo "--- Notes de release ---"
+          cat release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: combined/twitch-combined.user.js
           tag_name: ${{ github.ref_name }}
           name: TwVodNoAdsJCed ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
