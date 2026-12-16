@@ -1,6 +1,6 @@
 /* globals window, document, console, localStorage, location, stats, seenVodIds,
          saveStats, logStats, tnsAdsEnabled, tnsVodsEnabled, isEnabled,
-         declareOptions, hookWindowWorker, hookFetch, removeRestrictions, watchDOM,
+         declareOptions, hookWindowWorker, hookFetch, hookVodAdsXHR, removeRestrictions, watchDOM,
          monitorPlayerBuffering, onContentLoaded, injectHeaderButtons, toggleEnabled,
          applyFeatureFlag, toggleStatsPanel, PlayerBufferingFix, ourTwitchAdSolutionsVersion */
 
@@ -187,6 +187,8 @@ hookWindowWorker();
 console.log('[TwVodNoAdsJCed] hookWindowWorker OK');
 hookFetch();
 console.log('[TwVodNoAdsJCed] hookFetch OK');
+hookVodAdsXHR();
+console.log('[TwVodNoAdsJCed] hookVodAdsXHR OK');
 removeRestrictions();
 console.log('[TwVodNoAdsJCed] removeRestrictions OK');
 watchDOM();

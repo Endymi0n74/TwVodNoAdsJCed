@@ -8,6 +8,7 @@
  *   - stripAdSegments (suppression des segments pub dans un m3u8)
  *   - parseAttributes (parsing des attributs #EXT-X-STREAM-INF)
  *   - hookFetch (filtrage des requêtes GQL : device ID, player type, picture-by-picture)
+ *   - shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com)
  *
  * Usage : node combined/test-unit.js
  */
@@ -136,8 +137,8 @@ console.log('\n▶ parseAttributes');
 })();
 
 // ─── 3. hookFetch ───
-console.log('\n▶ hookFetch');
-(async function() {
+async function testHookFetch() {
+    console.log('\n▶ hookFetch');
     const src = extractFunction(SCRIPT_SRC, 'hookFetch');
     // Contexte sandbox : on doit fournir window.realFetch, window.fetch, GQLDeviceID, etc.
     const sandboxCode = `
@@ -150,6 +151,7 @@ console.log('\n▶ hookFetch');
         let ForceAccessTokenPlayerType = 'popout';
         const postTwitchWorkerMessage = (key, value) => { window.__lastWM = {key, value}; };
         const realFetch = (url, init) => new Response('ok', { status: 200 });
+        const shouldBlockVodAdRequest = () => false;
         const window = {
             realFetch: realFetch,
             fetch: null
@@ -184,10 +186,115 @@ console.log('\n▶ hookFetch');
         method: 'GET'
     });
     assert(r.status === 200, 'requête non-GQL passe normalement');
+}
+
+// ─── 4. shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com) ───
+console.log('\n▶ shouldBlockVodAdRequest');
+(function() {
+    const src = extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest');
+    function makeBlocker({ pathname, hostname, search, ads }) {
+        const sandboxCode = `
+            let tnsAdsEnabled = ${ads};
+            let vodAdBlockCount = 0;
+            const console = { log: () => {} };
+            const window = { location: { pathname: ${JSON.stringify(pathname)}, hostname: ${JSON.stringify(hostname)}, search: ${JSON.stringify(search || '')}, href: 'https://www.twitch.tv' + ${JSON.stringify(pathname)} + ${JSON.stringify(search || '')} } };
+            ${src}
+            return shouldBlockVodAdRequest;
+        `;
+        return new Function(sandboxCode)();
+    }
+    const vodPage = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: true });
+    assert(vodPage('https://edge.ads.twitch.tv/2018-01-01/3p/ads?bp=preroll', 'fetch') === true, 'edge.ads.twitch.tv bloqué sur /videos/<id>');
+    assert(vodPage('https://s.amazon-adsystem.com/ads', 'xhr') === true, 'amazon-adsystem.com bloqué sur /videos/<id>');
+    assert(vodPage('https://usher.ttvnw.net/vod/123.m3u8', 'fetch') === false, 'usher non bloqué');
+    assert(vodPage('https://example.com/?r=edge.ads.twitch.tv', 'fetch') === false, 'hôte inconnu non bloqué (pas de sous-chaîne)');
+
+    const channelVodPage = makeBlocker({ pathname: '/somechannel/v/1234567890', hostname: 'www.twitch.tv', ads: true });
+    assert(channelVodPage('https://edge.ads.twitch.tv/ads', 'fetch') === true, '/<chaîne>/v/<id> : pub VOD bloquée');
+
+    const livePage = makeBlocker({ pathname: '/somechannel', hostname: 'www.twitch.tv', ads: true });
+    assert(livePage('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'page live : pas de blocage CSAI (chemin vaft inchangé)');
+
+    const embedPage = makeBlocker({ pathname: '/', hostname: 'player.twitch.tv', search: '?video=v1234567890', ads: true });
+    assert(embedPage('https://edge.ads.twitch.tv/ads', 'fetch') === true, 'player embarqué ?video=v<id> : pub VOD bloquée');
+
+    const adsOff = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: false });
+    assert(adsOff('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'blocage pubs OFF : pub VOD non bloquée');
 })();
 
-// ─── Résumé ───
-console.log('\n═════════════════════════════════════════════════════');
-console.log('Résultat : ' + passed + ' assertions OK, ' + failed + ' échec(s)');
-console.log('══════════════════════════════════════════════════════');
-process.exit(failed ? 1 : 0);
+// ─── 5. Intégration : hookFetch rejette les pubs VOD + hookVodAdsXHR redirige ───
+async function testVodAdHooks() {
+    console.log('\n▶ hookFetch + hookVodAdsXHR (pubs VOD)');
+    const fetchSrc = extractFunction(SCRIPT_SRC, 'hookFetch');
+    const blockSrc = extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest');
+    const xhrSrc = extractFunction(SCRIPT_SRC, 'hookVodAdsXHR');
+    const sandboxCode = `
+        let GQLDeviceID = null;
+        let ClientVersion = null;
+        let ClientSession = null;
+        let ClientIntegrityHeader = null;
+        let AuthorizationHeader = null;
+        let tnsAdsEnabled = true;
+        let vodAdBlockCount = 0;
+        let ForceAccessTokenPlayerType = 'popout';
+        const postTwitchWorkerMessage = () => {};
+        const console = { log: () => {} };
+        const realFetch = (url, init) => new Response('ok', { status: 200 });
+        const window = {
+            location: { pathname: '/videos/1234567890', hostname: 'www.twitch.tv', search: '', href: 'https://www.twitch.tv/videos/1234567890' },
+            realFetch: realFetch,
+            fetch: null
+        };
+        const xhrOpened = [];
+        function XMLHttpRequest() {}
+        XMLHttpRequest.prototype.open = function (method, url) { xhrOpened.push(url); };
+        ${blockSrc}
+        ${fetchSrc}
+        ${xhrSrc}
+        hookFetch();
+        hookVodAdsXHR();
+        hookVodAdsXHR();
+        return { hookedFetch: window.fetch, xhrOpened, MockXHR: XMLHttpRequest, setAds: (v) => { tnsAdsEnabled = v; } };
+    `;
+    const { hookedFetch, xhrOpened, MockXHR, setAds } = new Function(sandboxCode)();
+
+    let error = null;
+    try {
+        await hookedFetch('https://edge.ads.twitch.tv/2018-01-01/3p/ads?bp=preroll', {});
+    } catch (e) {
+        error = e;
+    }
+    assert(
+        error instanceof TypeError && error.message === 'Failed to fetch',
+        'fetch : pub VOD rejetée (TypeError Failed to fetch)'
+    );
+
+    const okResp = await hookedFetch('https://usher.ttvnw.net/vod/123.m3u8', {});
+    assert(okResp.status === 200, 'fetch : requête non pub passe normalement sur page VOD');
+
+    const xhr = new MockXHR();
+    xhr.open('GET', 'https://edge.ads.twitch.tv/ads?bp=midroll');
+    assert(
+        xhrOpened[xhrOpened.length - 1] === 'https://blocked-vod-ad.invalid/',
+        'xhr : pub VOD redirigée vers .invalid'
+    );
+
+    xhr.open('GET', 'https://gql.twitch.tv/gql');
+    assert(xhrOpened[xhrOpened.length - 1] === 'https://gql.twitch.tv/gql', 'xhr : requête normale inchangée');
+
+    assert(MockXHR.prototype.open.__twVodAdsHooked === true, 'hookVodAdsXHR idempotent (drapeau posé)');
+
+    setAds(false);
+    const offResp = await hookedFetch('https://edge.ads.twitch.tv/ads', {});
+    assert(offResp.status === 200, 'fetch : toggle pubs OFF → pub VOD non bloquée');
+}
+
+// ─── Lancement ───
+(async function main() {
+    await testHookFetch();
+    await testVodAdHooks();
+    console.log('\n═════════════════════════════════════════════════════');
+    console.log('Résultat : ' + passed + ' assertions OK, ' + failed + ' échec(s)');
+    console.log('══════════════════════════════════════════════════════');
+    process.exit(failed ? 1 : 0);
+})();

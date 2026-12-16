@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.6 (2026-12-16)
+- **Blocage des pubs sur les VODs (replays)** : les pubs VOD sont des pubs côté client (CSAI), absentes du m3u8, donc invisibles du hook worker. Le script bloque désormais, sur les pages VOD uniquement (`/videos/<id>`, `/<chaîne>/v/<id>`, player embarqué `player.twitch.tv/?video=v<id>`), les requêtes vers `edge.ads.twitch.tv` et `amazon-adsystem.com` : `fetch` rejette avec `TypeError('Failed to fetch')` et `XMLHttpRequest.open` redirige vers un hôte `.invalid` (erreur réseau pour le player, qui joue la VOD sans pub)
+- **Respect du toggle pubs** : si « 📺 Blocage pubs » est OFF (`tnsAdsEnabled = false`), les pubs VOD ne sont pas bloquées ; les pages live ne sont pas touchées (chemin vaft inchangé)
+- Tests unitaires ajoutés pour `shouldBlockVodAdRequest` (page VOD, page chaîne `/v/<id>`, player embarqué, page live, toggle OFF, hôte usurpé)
+
 ## v1.1.5 (2026-11-12)
 - **Fix blocage des midroll ads** : `processM3U8` ne renvoie plus le playlist brut quand les infos de résolution sont absentes. Le stripping (`stripAdSegments`) s'applique désormais même sans `currentResolution`, et un `streamInfo` temporaire (persisté, `IsTemporary`) est créé pour les playlists midroll jamais vues via `/channel/hls/` → les midrolls sont de nouveau bloqués
 - **Fix `updateAdblockBanner` manquante** : fonction perdue lors du refactor modulaire (appelée par `worker-utils.js` et `player.js`) → `ReferenceError` à chaque pub. Réimplémentée d'après vaft (overlay « Blocking ads »)

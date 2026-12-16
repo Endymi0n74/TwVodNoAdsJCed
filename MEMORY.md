@@ -5,7 +5,7 @@
 ## État actuel
 
 - **Répertoire de travail :** `D:\codex\TwVodNoAdsJCed`
-- **Version :** 1.1.5 (équivalente au repo GitHub `Endymi0n74/TwVodNoAdsJCed`)
+- **Version :** 1.1.6 (équivalente au repo GitHub `Endymi0n74/TwVodNoAdsJCed`)
 - **Statut :** build modulaire opérationnel, tous les tests OK
 
 ## Structure (modulaire)
@@ -20,7 +20,7 @@ D:\codex\TwVodNoAdsJCed/
 ├── combined/
 │   ├── twitch-combined.user.js # Généré par build.js (à installer dans Tampermonkey)
 │   ├── test-buildVodPlaylist.js # Harness de test Node (110 assertions)
-│   └── test-unit.js             # Tests unitaires (stripAdSegments, parseAttributes, hookFetch — 18 assertions)
+│   └── test-unit.js             # Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest + hooks VOD)
 ├── src/
 │   ├── core/
 │   │   ├── globals.js          # TOUTES les variables globales partagées (déclarées en premier, TDZ-safe)
@@ -41,7 +41,7 @@ D:\codex\TwVodNoAdsJCed/
 │   │   ├── worker-utils.js      # hookWindowWorker (injection Worker blob)
 │   │   ├── ads.js               # stripAdSegments, processM3U8, getStreamUrlForResolution
 │   │   ├── player.js            # getPlayerAndState, doTwitchPlayerTask, monitorPlayerBuffering
-│   │   ├── fetch-hook.js        # hookFetch (contexte page), handleWorkerFetchRequest
+│   │   ├── fetch-hook.js        # hookFetch (contexte page), shouldBlockVodAdRequest + hookVodAdsXHR (pubs VOD), handleWorkerFetchRequest
 │   │   └── storage.js           # stats, saveStats, logStats, kill-switches, applyFeatureFlag
 │   ├── ui.js                    # Boutons header, panneau stats, CSS (MutationObserver)
 │   └── main.js                  # Orchestration, onContentLoaded, assemble final
@@ -77,6 +77,8 @@ D:\codex\TwVodNoAdsJCed/
 6. **Taille du .user.js** : les JSDoc sont inclus dans le fichier généré (95.4 Ko). Acceptable pour Tampermonkey.
 
 ## Correctifs récents
+
+- **Pubs VOD (replays) de retour (v1.1.6, fetch-hook.js + main.js)** : les pubs des VODs sont côté client (CSAI), absentes du m3u8 → le hook worker ne les voit jamais. `shouldBlockVodAdRequest()` + `hookVodAdsXHR()` bloquent les requêtes vers `edge.ads.twitch.tv` et `amazon-adsystem.com` uniquement sur les pages VOD (`/videos/<id>`, `/<chaîne>/v/<id>`, player embarqué `player.twitch.tv/?video=v<id>`) et si `tnsAdsEnabled` est true. `fetch` rejette (`TypeError('Failed to fetch')`), `XMLHttpRequest.open` redirige vers `https://blocked-vod-ad.invalid/` (erreur réseau pour le player, qui joue la VOD sans pub). Repris de ryanbr/TwitchAdSolutions PR #265 (v68.5.20). Pages live : chemin inchangé. Tests ajoutés dans `combined/test-unit.js` (détection + intégration hookFetch/hookVodAdsXHR ; le harness async attend maintenant la fin des tests avant le résumé).
 
 - **Blocage des midroll ads (processM3U8, src/core/ads.js)** : le `return textStr` précoce quand `streamInfo.Urls[url]` est absent (cas des midrolls, dont l'URL m3u8 n'est pas dans la map des résolutions du live) empêchait tout stripping/backup-player → le midroll fuyait. Le stripping (`stripAdSegments`, détection par `AdSignifier`) s'applique maintenant même sans `currentResolution` ; seul le backup player (qui nécessite `currentResolution`) reste conditionné. Les midrolls sont de nouveau bloqués.
 

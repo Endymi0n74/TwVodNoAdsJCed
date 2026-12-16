@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.5-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.1.6-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 [🇫🇷 Français](README.md) · **🇬🇧 English**
 
@@ -12,7 +12,7 @@ Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolu
 
 ## ✨ Features
 
-- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, fixes buffering
+- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, fixes buffering. On VODs (client-side ads, outside the m3u8), ad requests to `edge.ads.twitch.tv` and `amazon-adsystem.com` are blocked
 - **Sub-only VODs** — usher bypass: when `usher.ttvnw.net/vod/` returns a **403** (VOD reserved for subscribers), the script builds a direct CDN playlist from the GQL metadata (`seekPreviewsURL`) → the video starts playing
 - **Un-muting VODs** — rewriting `-unmuted` → `-muted` in the cloudfront playlists (gets the segments with the original audio)
 - **Buttons in the Twitch header** — `📊 Stats` (drop-down panel with the counters) and `⏻ ON/OFF` (enable/disable the script)
