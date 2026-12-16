@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwVodNoAdsJCed
 // @namespace    https://github.com/Endymi0n74/TwVodNoAdsJCed
-// @version      1.1.9
+// @version      1.1.10
 // @description  Block Twitch ads + watch sub-only VODs (with unmute)
 // @updateURL    https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
 // @downloadURL  https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
@@ -635,7 +635,7 @@ function getAccessToken(channelName, playerType) {
          PlayerReloadMinimalRequestsPlayerIndex, BackupPlayerTypes, FallbackPlayerType,
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
-         SimulatedAdsDepth */
+         SimulatedAdsDepth, URL, Request, isVodAdHost, isTwitchAdProxyUrl */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -664,6 +664,21 @@ function hookWorkerFetch() {
     console.log('hookWorkerFetch (vaft)');
     const realFetch = fetch;
     fetch = async function (url, options) {
+        // Pubs CSAI (VOD et live) demandées depuis le worker : edge.ads.twitch.tv,
+        // amazon-adsystem.com, Tungsten, scripts proxy /r/ts/. Accepte string, URL ou Request.
+        let adCheckUrl = '';
+        if (typeof url === 'string') adCheckUrl = url.trimEnd();
+        else if (typeof URL !== 'undefined' && url instanceof URL) adCheckUrl = url.href;
+        else if (typeof Request !== 'undefined' && url instanceof Request) adCheckUrl = url.url;
+        if (tnsAdsEnabled && adCheckUrl) {
+            try {
+                const parsedUrl = new URL(adCheckUrl);
+                const host = parsedUrl.hostname.toLowerCase();
+                if (isVodAdHost(host) || isTwitchAdProxyUrl(host, parsedUrl.pathname)) {
+                    return Promise.reject(new TypeError('Failed to fetch'));
+                }
+            } catch (err) {}
+        }
         if (typeof url === 'string') {
             if (AdSegmentCache.has(url)) {
                 return new Promise(function (resolve, reject) {
@@ -921,7 +936,7 @@ function hookWorkerFetch() {
          IsAdStrippingEnabled, SkipPlayerReloadOnHevc, AlwaysReloadPlayerOnAd,
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
          ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
-         stats, saveStats, refreshStatsPanel */
+         stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -1130,6 +1145,8 @@ function hookWindowWorker() {
                 ${stripAdSegments.toString()}
                 ${getStreamUrlForResolution.toString()}
                 ${processM3U8.toString()}
+                ${isVodAdHost.toString()}
+                ${isTwitchAdProxyUrl.toString()}
                 ${hookWorkerFetch.toString()}
                 ${declareOptions.toString()}
                 ${getAccessToken.toString()}
@@ -1917,23 +1934,26 @@ window.realFetch = window.fetch;
 let vodAdBlockCount = 0;
 
 /**
- * Hôte `.invalid` (jamais résolu) utilisé pour neutraliser les pubs VOD.
+ * Compteur de requêtes publicitaires CSAI bloquées hors pages VOD (live, accueil, embed live).
+ * @type {number}
+ */
+let csaiAdBlockCount = 0;
+
+/**
+ * Hôte `.invalid` (jamais résolu) utilisé pour neutraliser les pubs vidéo.
  * @type {string}
  */
 const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
 
 /**
- * Indique si un hôte appartient au circuit pub VOD (edge.ads Twitch, Amazon Ads, Tungsten).
+ * Indique si un hôte appartient au circuit pub vidéo Twitch (edge.ads.twitch.tv,
+ * ads.twitch.tv, Amazon Ads, Tungsten).
  *
  * @param {string} host - Nom d'hôte en minuscules
- * @returns {boolean} true si l'hôte est un hôte publicitaire VOD
+ * @returns {boolean} true si l'hôte est un hôte publicitaire
  */
 function isVodAdHost(host) {
-    return (
-        /(^|\.)edge\.ads\.twitch\.tv$/.test(host) ||
-        /(^|\.)amazon-adsystem\.com$/.test(host) ||
-        host.includes('tungsten')
-    );
+    return /(^|\.)ads\.twitch\.tv$/.test(host) || /(^|\.)amazon-adsystem\.com$/.test(host) || host.includes('tungsten');
 }
 
 /**
@@ -1948,27 +1968,27 @@ function isTwitchAdProxyUrl(host, pathname) {
 }
 
 /**
- * Indique si une requête doit être bloquée sur une page VOD (replay) Twitch.
+ * Indique si une requête publicitaire CSAI doit être bloquée sur une page Twitch.
  *
- * Les pubs des VODs ne sont pas dans le m3u8 (le hook worker ne les voit pas) :
- * le player les demande à part via CSAI, `edge.ads.twitch.tv`, `amazon-adsystem.com`
- * ou le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts
- * proxy `twitch.tv/r/ts/...`, requêtes `tungsten`). Ces requêtes sont bloquées
- * uniquement sur les pages VOD (`/videos/<id>`, `/<chaîne>/v/<id>` et le player
- * embarqué `player.twitch.tv/?video=v<id>`) et seulement si le blocage des pubs
- * est activé (tnsAdsEnabled).
+ * Twitch sert des pubs côté client (CSAI) hors m3u8, via `edge.ads.twitch.tv`,
+ * `amazon-adsystem.com` ou le circuit Amazon/Tungsten (iframe
+ * `aax-eu.amazon-adsystem.com`, scripts proxy `twitch.tv/r/ts/...`, requêtes
+ * `tungsten`). Ces pubs existent sur les VODs et aussi sur les lives (marqueur
+ * `twitch-maf-ad`, requêtes `edge.ads.twitch.tv/ads?bp=preroll|midroll`) : le
+ * blocage s'applique donc sur toutes les pages Twitch (live, VOD, player
+ * embarqué), seulement si le blocage des pubs est activé (tnsAdsEnabled).
+ *
+ * Les requêtes bloquées sur une page VOD incrémentent `stats.vodAdsBlocked`.
+ * Celles bloquées sur les autres pages (live, accueil, embed live) sont
+ * seulement journalisées pour ne pas gonfler le compteur VOD.
  *
  * @param {string|URL|Request} url - URL de la requête
  * @param {string} transport - 'fetch', 'xhr', 'script' ou 'iframe' (pour les logs)
- * @returns {boolean} true si la requête est une pub VOD à bloquer
+ * @returns {boolean} true si la requête est une pub CSAI à bloquer
  */
 function shouldBlockVodAdRequest(url, transport) {
     if (!tnsAdsEnabled) return false;
     const loc = window.location;
-    const isVodPage =
-        /^\/(videos\/\d+|[^/]+\/v\/\d+)/.test(loc.pathname) ||
-        (loc.hostname === 'player.twitch.tv' && /[?&]video=v?\d+/.test(loc.search));
-    if (!isVodPage) return false;
     let raw = '';
     if (typeof url === 'string') raw = url;
     else if (typeof URL !== 'undefined' && url instanceof URL) raw = url.href;
@@ -1984,28 +2004,38 @@ function shouldBlockVodAdRequest(url, transport) {
     if (!isVodAdHost(host) && !isTwitchAdProxyUrl(host, parsed.pathname)) {
         return false;
     }
-    const n = ++vodAdBlockCount;
-    stats.vodAdsBlocked++;
-    saveStats();
-    refreshStatsPanel();
-    if (n === 1 || n % 10 === 0) {
-        console.log(
-            '[TwVodNoAdsJCed] Pub VOD bloquée (' +
-                transport +
-                ') #' +
-                n +
-                ' — ' +
-                host +
-                ' — total VOD : ' +
-                stats.vodAdsBlocked
-        );
+    const isVodPage =
+        /^\/(videos\/\d+|[^/]+\/v\/\d+)/.test(loc.pathname) ||
+        (loc.hostname === 'player.twitch.tv' && /[?&]video=v?\d+/.test(loc.search));
+    if (isVodPage) {
+        const n = ++vodAdBlockCount;
+        stats.vodAdsBlocked++;
+        saveStats();
+        refreshStatsPanel();
+        if (n === 1 || n % 10 === 0) {
+            console.log(
+                '[TwVodNoAdsJCed] Pub VOD bloquée (' +
+                    transport +
+                    ') #' +
+                    n +
+                    ' — ' +
+                    host +
+                    ' — total VOD : ' +
+                    stats.vodAdsBlocked
+            );
+        }
+    } else {
+        const n = ++csaiAdBlockCount;
+        if (n === 1 || n % 10 === 0) {
+            console.log('[TwVodNoAdsJCed] Pub CSAI bloquée (' + transport + ') #' + n + ' — ' + host);
+        }
     }
     return true;
 }
 
 /**
- * Hook DOM : neutralise les scripts et iframes du circuit pub VOD
- * (Amazon Ads, Tungsten, scripts proxy Twitch `/r/ts/`).
+ * Hook DOM : neutralise les scripts et iframes du circuit pub vidéo CSAI
+ * (VOD et live : Amazon Ads, Tungsten, scripts proxy Twitch `/r/ts/`).
  *
  * Twitch injecte ces éléments dynamiquement : on remplace leur URL par un hôte
  * `.invalid` (même méthode que le hook XHR) via les setters `src` et `setAttribute`.
@@ -2179,9 +2209,9 @@ function ensureVodAdsXhrHook() {
 }
 
 /**
- * Hook XMLHttpRequest sur le contexte page pour bloquer les pubs VOD.
+ * Hook XMLHttpRequest sur le contexte page pour bloquer les pubs vidéo CSAI (VOD et live).
  *
- * Twitch demande ses pubs VOD en XHR et remplace `XMLHttpRequest.prototype.open`
+ * Twitch demande ses pubs en XHR et remplace `XMLHttpRequest.prototype.open`
  * après le démarrage du script : on redirige la requête pub vers un hôte
  * `.invalid` et on pose un garde accesseur + une vérification périodique pour
  * que le hook survive au remplacement.
@@ -2299,7 +2329,7 @@ function hookFetch() {
                 }
             }
         }
-        // Pubs VOD (replays) : requêtes CSAI vers edge.ads.twitch.tv / amazon-adsystem.com
+        // Pubs CSAI (VOD et live) : requêtes vers edge.ads.twitch.tv / amazon-adsystem.com
         if (shouldBlockVodAdRequest(url, 'fetch')) {
             return Promise.reject(new TypeError('Failed to fetch'));
         }
@@ -2506,7 +2536,7 @@ function applyFeatureFlag(flag, enabled) {
  * @returns {void}
  */
 function injectStyles() {
-    if (document.getElementById('tns-hbtn-style')) {
+    if (document.getElementById('tns-hbtn-style') || !document.head) {
         return;
     }
     try {
@@ -2685,13 +2715,12 @@ function findContainer() {
  * @returns {void}
  */
 function injectHeaderButtons(disabledOnly) {
-    injectStyles();
-
     /**
      * Tente l'injection une fois. Retourne true si déjà injecté ou injection réussie.
      * @returns {boolean}
      */
     const tryInject = function () {
+        injectStyles();
         if (document.getElementById('tns-hstats') || document.getElementById('tns-htoggle')) {
             return true;
         }
@@ -2824,7 +2853,7 @@ function watchDOM() {
                 }
             }
         });
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    }).observe(document.documentElement || document, { childList: true, subtree: true });
 }
 
 /**

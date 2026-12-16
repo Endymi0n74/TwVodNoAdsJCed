@@ -8,7 +8,7 @@
  *   - stripAdSegments (suppression des segments pub dans un m3u8)
  *   - parseAttributes (parsing des attributs #EXT-X-STREAM-INF)
  *   - hookFetch (filtrage des requêtes GQL : device ID, player type, picture-by-picture)
- *   - shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com / Tungsten / /r/ts/)
+ *   - shouldBlockVodAdRequest (pubs CSAI VOD + live : edge.ads/ads.twitch.tv / amazon-adsystem.com / Tungsten / /r/ts/)
  *   - hookVodAdsXHR + garde anti-remplacement (Twitch écrase XMLHttpRequest.prototype.open)
  *   - hookVodAdsDOM (scripts / iframes pubs VOD)
  *   - processM3U8 + handleAdBlockBannerMessage (compteur pubs réellement bloquées)
@@ -204,7 +204,7 @@ async function testHookFetch() {
     assert(r.status === 200, 'requête non-GQL passe normalement');
 }
 
-// ─── 4. shouldBlockVodAdRequest (pubs VOD : edge.ads/amazon/Tungsten/r/ts) ───
+// ─── 4. shouldBlockVodAdRequest (pubs CSAI : edge.ads/ads.twitch.tv, amazon, Tungsten, /r/ts, live + VOD) ───
 console.log('\n▶ shouldBlockVodAdRequest');
 (function() {
     const src = [
@@ -216,15 +216,17 @@ console.log('\n▶ shouldBlockVodAdRequest');
         const sandboxCode = `
             let tnsAdsEnabled = ${ads};
             let vodAdBlockCount = 0;
+            let csaiAdBlockCount = 0;
             const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
             let saveCalls = 0;
             let refreshCalls = 0;
             const saveStats = () => { saveCalls++; };
             const refreshStatsPanel = () => { refreshCalls++; };
-            const console = { log: () => {} };
+            const logs = [];
+            const console = { log: (...a) => logs.push(a.join(' ')) };
             const window = { location: { pathname: ${JSON.stringify(pathname)}, hostname: ${JSON.stringify(hostname)}, search: ${JSON.stringify(search || '')}, href: 'https://www.twitch.tv' + ${JSON.stringify(pathname)} + ${JSON.stringify(search || '')} } };
             ${src}
-            return { shouldBlockVodAdRequest, stats, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls };
+            return { shouldBlockVodAdRequest, stats, logs, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls, getLogs: () => logs };
         `;
         return new Function(sandboxCode)();
     }
@@ -238,13 +240,48 @@ console.log('\n▶ shouldBlockVodAdRequest');
     assert(vodPage.shouldBlockVodAdRequest('https://usher.ttvnw.net/vod/123.m3u8', 'fetch') === false, 'usher non bloqué');
     assert(vodPage.shouldBlockVodAdRequest('https://example.com/?r=edge.ads.twitch.tv', 'fetch') === false, 'hôte inconnu non bloqué (pas de sous-chaîne)');
     assert(vodPage.stats.vodAdsBlocked === 2, 'compteur inchangé pour requêtes non pub');
+    assert(
+        vodPage.shouldBlockVodAdRequest(new URL('https://edge.ads.twitch.tv/ads?bp=preroll'), 'fetch') === true,
+        'URL objet : pub VOD bloquée'
+    );
+    assert(
+        vodPage.shouldBlockVodAdRequest(new Request('https://edge.ads.twitch.tv/ads?bp=midroll'), 'fetch') === true,
+        'Request objet : pub VOD bloquée'
+    );
+    assert(vodPage.stats.vodAdsBlocked === 4, 'URL + Request : compteur vodAdsBlocked = 4');
+    assert(
+        vodPage.shouldBlockVodAdRequest(new Request('https://usher.ttvnw.net/vod/1.m3u8'), 'fetch') === false,
+        'Request non pub : pas de blocage'
+    );
 
     const channelVodPage = makeBlocker({ pathname: '/somechannel/v/1234567890', hostname: 'www.twitch.tv', ads: true });
     assert(channelVodPage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === true, '/<chaîne>/v/<id> : pub VOD bloquée');
 
     const livePage = makeBlocker({ pathname: '/somechannel', hostname: 'www.twitch.tv', ads: true });
-    assert(livePage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'page live : pas de blocage CSAI (chemin vaft inchangé)');
+    assert(
+        livePage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads?bp=midroll', 'fetch') === true,
+        'page live : pub CSAI edge.ads.twitch.tv bloquée'
+    );
+    assert(
+        livePage.shouldBlockVodAdRequest('https://ads.twitch.tv/ads', 'fetch') === true,
+        'page live : hôte ads.twitch.tv bloqué'
+    );
     assert(livePage.stats.vodAdsBlocked === 0, 'page live : compteur VOD non incrémenté');
+    assert(
+        livePage.getSaveCalls() === 0 && livePage.getRefreshCalls() === 0,
+        'page live : pas de save/refresh du compteur VOD'
+    );
+    assert(
+        livePage.getLogs().some((l) => l.includes('Pub CSAI bloquée') && l.includes('edge.ads.twitch.tv')),
+        'page live : log Pub CSAI bloquée (fetch)'
+    );
+
+    const liveEmbed = makeBlocker({ pathname: '/', hostname: 'player.twitch.tv', search: '?channel=somechannel', ads: true });
+    assert(
+        liveEmbed.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads?bp=preroll', 'fetch') === true,
+        'player embarqué live : pub CSAI bloquée'
+    );
+    assert(liveEmbed.stats.vodAdsBlocked === 0, 'player embarqué live : compteur VOD non incrémenté');
 
     const embedPage = makeBlocker({ pathname: '/', hostname: 'player.twitch.tv', search: '?video=v1234567890', ads: true });
     assert(embedPage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === true, 'player embarqué ?video=v<id> : pub VOD bloquée');
@@ -284,14 +321,14 @@ console.log('\n▶ shouldBlockVodAdRequest');
     assert(adCircuitPage.stats.vodAdsBlocked === 4, 'compteur : 4 pubs du circuit Amazon/Tungsten bloquées');
 
     assert(
-        livePage.shouldBlockVodAdRequest('https://www.twitch.tv/r/ts/?s=abc', 'script') === false,
-        'page live : script /r/ts non bloqué'
+        livePage.shouldBlockVodAdRequest('https://www.twitch.tv/r/ts/?s=abc', 'script') === true,
+        'page live : script /r/ts bloqué'
     );
     assert(
-        livePage.shouldBlockVodAdRequest('https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent', 'fetch') === false,
-        'page live : requête Tungsten non bloquée'
+        livePage.shouldBlockVodAdRequest('https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent', 'fetch') === true,
+        'page live : requête Tungsten bloquée'
     );
-    assert(livePage.stats.vodAdsBlocked === 0, 'page live : compteur toujours à 0');
+    assert(livePage.stats.vodAdsBlocked === 0, 'page live : compteur VOD toujours à 0');
 
     assert(
         embedPage.shouldBlockVodAdRequest('https://player.twitch.tv/r/ts/ads.js', 'script') === true,
@@ -320,6 +357,7 @@ async function testVodAdHooks() {
         let AuthorizationHeader = null;
         let tnsAdsEnabled = true;
         let vodAdBlockCount = 0;
+        let csaiAdBlockCount = 0;
         let ForceAccessTokenPlayerType = 'popout';
         const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
         let saveCalls = 0;
@@ -521,6 +559,7 @@ function testVodAdsXhrGuard() {
     const sandboxCode = `
         let tnsAdsEnabled = true;
         let vodAdBlockCount = 0;
+        let csaiAdBlockCount = 0;
         const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
         const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
         const saveStats = () => {};
@@ -646,6 +685,7 @@ function testVodAdsDom() {
         const sandboxCode = `
             let tnsAdsEnabled = true;
             let vodAdBlockCount = 0;
+            let csaiAdBlockCount = 0;
             const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
             const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
             const saveStats = () => {};
@@ -717,10 +757,14 @@ function testVodAdsDom() {
     const live = makeSandbox('/somechannel', 'www.twitch.tv', '');
     const liveScript = new live.FakeScript();
     liveScript.src = 'https://www.twitch.tv/r/ts/?s=abc';
-    assert(liveScript.src === 'https://www.twitch.tv/r/ts/?s=abc', 'DOM page live : script /r/ts non bloqué');
+    assert(liveScript.src === 'https://blocked-vod-ad.invalid/', 'DOM page live : script /r/ts bloqué');
     const liveIframe = new live.FakeIFrame();
     liveIframe.src = 'https://aax-eu.amazon-adsystem.com/s/iu3';
-    assert(liveIframe.src === 'https://aax-eu.amazon-adsystem.com/s/iu3', 'DOM page live : iframe Amazon non bloqué');
+    assert(liveIframe.src === 'https://blocked-vod-ad.invalid/', 'DOM page live : iframe Amazon bloqué');
+    const liveEdge = new live.FakeIFrame();
+    liveEdge.src = 'https://edge.ads.twitch.tv/ads?bp=midroll';
+    assert(liveEdge.src === 'https://blocked-vod-ad.invalid/', 'DOM page live : iframe edge.ads bloqué');
+    assert(live.stats.vodAdsBlocked === 0, 'DOM page live : compteur VOD non incrémenté');
 }
 
 // ─── 10. Compteur pubs live : seulement les pubs réellement bloquées ───
@@ -962,6 +1006,8 @@ function testWorkerAdBlockWiring() {
         function getStreamUrlForResolution() {}
         function processM3U8() {}
         function hookWorkerFetch() {}
+        function isVodAdHost() {}
+        function isTwitchAdProxyUrl() {}
         function declareOptions() {}
         function getAccessToken() {}
         function gqlRequest() {}

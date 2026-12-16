@@ -5,7 +5,7 @@
          PlayerReloadMinimalRequestsPlayerIndex, BackupPlayerTypes, FallbackPlayerType,
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
-         SimulatedAdsDepth */
+         SimulatedAdsDepth, URL, Request, isVodAdHost, isTwitchAdProxyUrl */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -34,6 +34,21 @@ function hookWorkerFetch() {
     console.log('hookWorkerFetch (vaft)');
     const realFetch = fetch;
     fetch = async function (url, options) {
+        // Pubs CSAI (VOD et live) demandées depuis le worker : edge.ads.twitch.tv,
+        // amazon-adsystem.com, Tungsten, scripts proxy /r/ts/. Accepte string, URL ou Request.
+        let adCheckUrl = '';
+        if (typeof url === 'string') adCheckUrl = url.trimEnd();
+        else if (typeof URL !== 'undefined' && url instanceof URL) adCheckUrl = url.href;
+        else if (typeof Request !== 'undefined' && url instanceof Request) adCheckUrl = url.url;
+        if (tnsAdsEnabled && adCheckUrl) {
+            try {
+                const parsedUrl = new URL(adCheckUrl);
+                const host = parsedUrl.hostname.toLowerCase();
+                if (isVodAdHost(host) || isTwitchAdProxyUrl(host, parsedUrl.pathname)) {
+                    return Promise.reject(new TypeError('Failed to fetch'));
+                }
+            } catch (err) {}
+        }
         if (typeof url === 'string') {
             if (AdSegmentCache.has(url)) {
                 return new Promise(function (resolve, reject) {

@@ -5,7 +5,7 @@
 ## État actuel
 
 - **Répertoire de travail :** `D:\codex\TwVodNoAdsJCed`
-- **Version :** 1.1.9 (commitée, poussée, tag `v1.1.9` + release GitHub publiée ; alignée avec le repo GitHub `Endymi0n74/TwVodNoAdsJCed`)
+- **Version :** 1.1.10 (commitée, poussée, tag `v1.1.10` + release GitHub publiée ; alignée avec le repo GitHub `Endymi0n74/TwVodNoAdsJCed`)
 - **Statut :** build modulaire opérationnel, tous les tests OK
 
 ## Structure (modulaire)
@@ -19,7 +19,7 @@ D:\codex\TwVodNoAdsJCed/
 ├── build.js                    # Concatène src/ → combined/twitch-combined.user.js
 ├── combined/
 │   ├── twitch-combined.user.js # Généré par build.js (à installer dans Tampermonkey)
-│   ├── test-buildVodPlaylist.js # Harness de test Node (110 assertions)
+│   ├── test-buildVodPlaylist.js # Harness de test Node (119 assertions)
 │   └── test-unit.js             # Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest + hooks VOD)
 ├── src/
 │   ├── core/
@@ -54,8 +54,8 @@ D:\codex\TwVodNoAdsJCed/
 |----------|------|
 | `node build.js` | Regénère `combined/twitch-combined.user.js` depuis `src/` |
 | `node --check combined/twitch-combined.user.js` | Vérification syntaxe JS |
-| `node combined/test-buildVodPlaylist.js` | Tests du bypass VOD + portes pubs/VODs (110 assertions) |
-| `node combined/test-unit.js` | Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest + hooks VOD + garde XHR + hookVodAdsDOM + fetch worker, panneau stats — 127 assertions) |
+| `node combined/test-buildVodPlaylist.js` | Tests du bypass VOD + portes pubs/VODs + blocage CSAI worker (119 assertions) |
+| `node combined/test-unit.js` | Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest VOD + live + hooks + garde XHR + hookVodAdsDOM + worker, panneau stats — 138 assertions) |
 | `npm run lint` | ESLint sur `src/` et `build.js` |
 | `npm run format` | Prettier sur `src/` et `build.js` |
 
@@ -78,7 +78,9 @@ D:\codex\TwVodNoAdsJCed/
 
 ## Correctifs récents
 
-- **Compteur « Pub bloquée » fiable (v1.1.9, ads.js + worker-utils.js + fetch-worker.js)** : le compteur `stats.adsBlocked` et le log `📺 Pub bloquée — total : N` ne s'incrémentent plus à la simple détection d'une pub (`hasAds && !isStrippingAdSegments`, qui comptait aussi les pubs qui passaient). `processM3U8` calcule `adBlocked` : vrai uniquement si une playlist de secours propre sans `AdSignifier` est servie, ou si `stripAdSegments` a réellement bloqué au moins un segment pub (nouveau flag `streamInfo.HasBlockedAdSegments`, distinct du simple marqueur `stitched`). `handleAdBlockBannerMessage(data, state)` ne compte/loggue que si `hasAds && adBlocked`, une seule fois par épisode publicitaire (reset quand `hasAds` devient false). Les pubs VOD restent comptées par `vodAdsBlocked`. Tests : `HasBlockedAdSegments` (marqueur seul ≠ blocage), `processM3U8` (leak → `adBlocked:false`, strippé → `adBlocked:true`, backup propre → `adBlocked:true`, backup contenant encore `stitched` + stripping OFF → `adBlocked:false`), `handleAdBlockBannerMessage` (détection/leak non comptés, anti-doublon, reset, total 2), branchement réel `hookWindowWorker` → listener `UpdateAdBlockBanner` (faux Worker : non bloquée non comptée, bloquée comptée une fois, reset). 127 assertions au total.
+- **Pubs CSAI bloquées aussi sur les lives (v1.1.10, fetch-hook.js + fetch-worker.js + worker-utils.js + main.js + ui.js)** : Twitch sert des pubs CSAI aussi sur les lives (`twitch-maf-ad`, requêtes `edge.ads.twitch.tv/ads?bp=preroll|midroll`). `shouldBlockVodAdRequest()` ne limite plus le blocage aux pages VOD : le circuit pub (`ads.twitch.tv` dont `edge.ads.twitch.tv`, `amazon-adsystem.com`, Tungsten, `/r/ts/`) est bloqué sur toutes les pages (live, VOD, embeds, accueil) quand `tnsAdsEnabled` est true. `fetch` rejette, XHR/DOM redirigent vers `blocked-vod-ad.invalid`. Sur les pages VOD, `stats.vodAdsBlocked` est incrémenté comme avant ; sur les autres pages (live), la requête bloquée est seulement journalisée `Pub CSAI bloquée (transport) #N — hôte` pour ne pas gonfler le compteur VOD. Le `fetch` du Worker Twitch (`hookWorkerFetch`) bloque aussi ces hôtes (`isVodAdHost`/`isTwitchAdProxyUrl` injectés dans le blob par `worker-utils.js`) pour une chaîne, un objet `URL` ou un objet `Request`. Robustesse `document-start` : `watchDOM()` observe `document` si `document.documentElement` est absent, `injectStyles()` attend `document.head` (appelé à chaque tentative de `injectHeaderButtons`). Tests navigateur réels (Edge headless, build local) : (1) live Jynxzi — `fetch('https://edge.ads.twitch.tv/...')` rejeté `TypeError: Failed to fetch`, XHR redirigé vers `blocked-vod-ad.invalid` (NetworkError), log `Pub CSAI bloquée (fetch) #1 — edge.ads.twitch.tv`, stream live lu normalement (68 s) ; (2) VOD Jynxzi 2959698980 — `fetch` edge.ads rejeté, log `Pub VOD bloquée (fetch) #1 — edge.ads.twitch.tv — total VOD : 1`, 3 requêtes pubs bloquées (`vodAdsBlocked: 3`), VOD lue normalement (17,8 s, 1280 px). Tests : 138 assertions unitaires + 119 assertions harness.
+
+- **Compteur « Pub bloquée » fiable (v1.1.9, ads.js + worker-utils.js + fetch-worker.js)** : le compteur `stats.adsBlocked` et le log `📺 Pub bloquée — total : N` ne s'incrémentent plus à la simple détection d'une pub (`hasAds && !isStrippingAdSegments`, qui comptait aussi les pubs qui passaient). `processM3U8` calcule `adBlocked` : vrai uniquement si une playlist de secours propre sans `AdSignifier` est servie, ou si `stripAdSegments` a réellement bloqué au moins un segment pub (nouveau flag `streamInfo.HasBlockedAdSegments`, distinct du simple marqueur `stitched`). `handleAdBlockBannerMessage(data, state)` ne compte/loggue que si `hasAds && adBlocked`, une seule fois par épisode publicitaire (reset quand `hasAds` devient false). Les pubs VOD restent comptées par `vodAdsBlocked`. Tests : `HasBlockedAdSegments` (marqueur seul ≠ blocage), `processM3U8` (leak → `adBlocked:false`, strippé → `adBlocked:true`, backup propre → `adBlocked:true`, backup contenant encore `stitched` + stripping OFF → `adBlocked:false`), `handleAdBlockBannerMessage` (détection/leak non comptés, anti-doublon, reset, total 2), branchement réel `hookWindowWorker` → listener `UpdateAdBlockBanner` (faux Worker : non bloquée non comptée, bloquée comptée une fois, reset). 127 assertions à l'époque (138 au total en v1.1.10).
 
 - **Pubs VOD : circuit Amazon/Tungsten + garde XHR (v1.1.8, fetch-hook.js + main.js)** : `shouldBlockVodAdRequest()` bloque aussi les hôtes Tungsten (tout label d'hôte contenant `tungsten`) et les scripts proxy Twitch `/r/ts/...` (`www.twitch.tv`, `player.twitch.tv`) sur les pages VOD uniquement. `hookVodAdsDOM()` remplace les setters `src` de `HTMLScriptElement`/`HTMLIFrameElement` et `Element.prototype.setAttribute` (script/iframe) pour rediriger pubs VOD (iframe `aax-eu.amazon-adsystem.com`, scripts `/r/ts`, Tungsten) vers `https://blocked-vod-ad.invalid/`. `hookVodAdsXHR()` mémorise l'`open` natif (`vodAdsXhrNativeOpen`) et pose un garde accesseur sur `XMLHttpRequest.prototype.open` (ré-emballe toute réassignation Twitch ; secours par assignation si `defineProperty` échoue) + `setInterval(ensureVodAdsXhrHook, 1000)` pour survivre à une redéfinition par `Object.defineProperty` ou à un `open` supprimé/non-fonction (marqueur `__twVodAdsHooked`, erreur du garde journalisée une seule fois via `vodAdsXhrGuardFailed`). Tests unitaires : 99 assertions à l'époque (hôtes Tungsten, `/r/ts` VOD/embed/live, garde XHR assignation + defineProperty + timer + open natif, hook DOM src/setAttribute/éléments normaux/page live).
 

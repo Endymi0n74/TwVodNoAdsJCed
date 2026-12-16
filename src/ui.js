@@ -8,7 +8,7 @@
  * @returns {void}
  */
 function injectStyles() {
-    if (document.getElementById('tns-hbtn-style')) {
+    if (document.getElementById('tns-hbtn-style') || !document.head) {
         return;
     }
     try {
@@ -187,13 +187,12 @@ function findContainer() {
  * @returns {void}
  */
 function injectHeaderButtons(disabledOnly) {
-    injectStyles();
-
     /**
      * Tente l'injection une fois. Retourne true si déjà injecté ou injection réussie.
      * @returns {boolean}
      */
     const tryInject = function () {
+        injectStyles();
         if (document.getElementById('tns-hstats') || document.getElementById('tns-htoggle')) {
             return true;
         }

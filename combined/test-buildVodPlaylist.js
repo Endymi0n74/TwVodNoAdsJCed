@@ -322,8 +322,8 @@ async function testGqlRetry() {
 }
 
 // ─── Portes pubs/VODs de hookWorkerFetch (simulation du blob) ───
-function extractHook() {
-    const start = SCRIPT_SRC.indexOf('function hookWorkerFetch(');
+function extractHook(name = 'hookWorkerFetch') {
+    const start = SCRIPT_SRC.indexOf('function ' + name + '(');
     let depth = 0;
     let i = SCRIPT_SRC.indexOf('{', start);
     for (; i < SCRIPT_SRC.length; i++) {
@@ -359,6 +359,8 @@ function buildBlob(initialFlags) {
         let tnsVodsEnabled = ${initialFlags.vods};
         function buildVodPlaylist() { return Promise.resolve(new Response('BY-PASSED-PLAYLIST', { status: 200 })); }
         async function processM3U8(url, text) { return text.replace(/ADSEG\.ts/g, 'STRIPPED.ts'); }
+        ${extractHook('isVodAdHost')}
+        ${extractHook('isTwitchAdProxyUrl')}
         ${extractHook()}
         return {
             hookWorkerFetch,
@@ -420,6 +422,55 @@ async function testGates() {
     r = await hookedFetch('https://d2nvs319pecx5r.cloudfront.net/xxx.m3u8', {});
     vodTxt = await r.text();
     assert(vodTxt.includes('seg-unmuted.ts'), '-unmuted conservé (dé-mute inactif)');
+
+    console.log('  pubs CSAI demandées depuis le worker (ads ON) → rejetées');
+    blob.updateFlags({ adsEnabled: true, vodsEnabled: true });
+    for (const adUrl of [
+        'https://edge.ads.twitch.tv/ads?bp=midroll',
+        'https://s.amazon-adsystem.com/ads',
+        'https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent',
+        'https://www.twitch.tv/r/ts/?s=abc'
+    ]) {
+        let err = null;
+        try {
+            await hookedFetch(adUrl, {});
+        } catch (e) {
+            err = e;
+        }
+        assert(
+            err instanceof TypeError && err.message === 'Failed to fetch',
+            'worker : pub CSAI rejetée (' + adUrl.split('/')[2] + ')'
+        );
+    }
+    r = await hookedFetch('https://gql.twitch.tv/gql', {});
+    assert(r.status === 404, 'worker : requête non pub passe (status 404 du mock)');
+    let errUrlObj = null;
+    try {
+        await hookedFetch(new URL('https://edge.ads.twitch.tv/ads?bp=preroll'), {});
+    } catch (e) {
+        errUrlObj = e;
+    }
+    assert(
+        errUrlObj instanceof TypeError && errUrlObj.message === 'Failed to fetch',
+        'worker : pub CSAI rejetée (URL objet)'
+    );
+    let errReqObj = null;
+    try {
+        await hookedFetch(new Request('https://s.amazon-adsystem.com/ads'), {});
+    } catch (e) {
+        errReqObj = e;
+    }
+    assert(
+        errReqObj instanceof TypeError && errReqObj.message === 'Failed to fetch',
+        'worker : pub CSAI rejetée (Request objet)'
+    );
+    r = await hookedFetch(new Request('https://gql.twitch.tv/gql'), {});
+    assert(r.status === 404, 'worker : Request non pub passe (status 404 du mock)');
+
+    console.log('  pubs CSAI depuis le worker (ads OFF) → passthrough');
+    blob.updateFlags({ adsEnabled: false, vodsEnabled: false });
+    r = await hookedFetch('https://edge.ads.twitch.tv/ads?bp=midroll', {});
+    assert(r.status === 404, 'worker : pub CSAI non bloquée quand blocage pubs OFF');
 }
 
 // ─── Lancement ───

@@ -77,7 +77,7 @@ function watchDOM() {
                 }
             }
         });
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    }).observe(document.documentElement || document, { childList: true, subtree: true });
 }
 
 /**
