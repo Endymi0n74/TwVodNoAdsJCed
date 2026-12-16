@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.11-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/github/v/release/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge&color=9146FF) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 **🇫🇷 Français** · [🇬🇧 English](README.en.md)
 
@@ -77,6 +77,7 @@ Basé sur [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSol
 
 ## 📂 Contenu du repo
 
+- `VERSION` — source unique de la version du userscript (injectée par `build.js` dans `@version` et le log de démarrage)
 - `combined/twitch-combined.user.js` — **le script** (à installer)
 - `combined/test-buildVodPlaylist.js` — harness de test Node du bypass VOD (mock fetch/GQL, 3 branches, format playlist) — `node combined/test-buildVodPlaylist.js`
 - `combined/test-unit.js` — tests unitaires (stripAdSegments, parseAttributes, hookFetch) — `node combined/test-unit.js`

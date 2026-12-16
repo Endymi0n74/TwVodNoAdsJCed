@@ -5,11 +5,11 @@
          applyFeatureFlag, toggleStatsPanel, PlayerBufferingFix, ourTwitchAdSolutionsVersion */
 
 /**
- * Version affichée du userscript (alignée avec @version dans build.js et
- * package.json). Sert aux logs de démarrage / diagnostic.
+ * Version affichée du userscript, injectée par build.js depuis le fichier
+ * VERSION (source unique). Sert aux logs de démarrage / diagnostic.
  * @type {string}
  */
-const ourScriptVersion = '1.1.11';
+const ourScriptVersion = '__SCRIPT_VERSION__';
 
 /**
  * Détection de conflit avec une autre version du script.

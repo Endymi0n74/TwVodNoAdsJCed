@@ -28,17 +28,28 @@ jobs:
       - name: Verify version matches tag
         run: |
           TAG=${GITHUB_REF_NAME#v}
-          SCRIPT_VERSION=$(grep -oP '@version\s+\K[\d.]+' combined/twitch-combined.user.js)
+          FILE_VERSION=$(tr -d '\r\n' < VERSION)
           echo "Tag version: $TAG"
-          echo "Script version: $SCRIPT_VERSION"
-          if [ "$TAG" != "$SCRIPT_VERSION" ]; then
-            echo "❌ Version mismatch: tag $TAG != script @version $SCRIPT_VERSION"
+          echo "VERSION file: $FILE_VERSION"
+          if [ "$TAG" != "$FILE_VERSION" ]; then
+            echo "❌ Version mismatch: tag $TAG != VERSION $FILE_VERSION"
             exit 1
           fi
           echo "✅ Version OK: $TAG"
 
       - name: Build userscript
         run: node build.js
+
+      - name: Verify built userscript version
+        run: |
+          TAG=${GITHUB_REF_NAME#v}
+          SCRIPT_VERSION=$(grep -oP '@version\s+\K[\d.]+' combined/twitch-combined.user.js)
+          echo "Built @version: $SCRIPT_VERSION"
+          if [ "$TAG" != "$SCRIPT_VERSION" ]; then
+            echo "❌ Built version mismatch: tag $TAG != @version $SCRIPT_VERSION"
+            exit 1
+          fi
+          echo "✅ Built version OK: $SCRIPT_VERSION"
 
       - name: Syntax check
         run: node --check combined/twitch-combined.user.js
@@ -47,6 +58,8 @@ jobs:
         run: |
           node combined/test-buildVodPlaylist.js
           node combined/test-unit.js
+          node scripts/extract-release-notes.test.js
+          node scripts/version.test.js
 
       - name: Extract release notes from CHANGELOG.md
         run: |

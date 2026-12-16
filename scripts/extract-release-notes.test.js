@@ -14,7 +14,7 @@ const { normalizeVersion, extractReleaseNotes, buildReleaseBody } = require('./e
 
 const ROOT = path.resolve(__dirname, '..');
 const CHANGELOG = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
-const PACKAGE_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+const CURRENT_VERSION = fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim();
 
 let passed = 0;
 let failed = 0;
@@ -38,9 +38,9 @@ check('normalizeVersion retire le préfixe v', () => {
     assert.strictEqual(normalizeVersion(''), '');
 });
 
-check('section de la version courante (package.json) présente et non vide', () => {
-    const notes = extractReleaseNotes(CHANGELOG, PACKAGE_VERSION);
-    assert(notes.startsWith('## v' + PACKAGE_VERSION), 'titre attendu');
+check('section de la version courante (VERSION) présente et non vide', () => {
+    const notes = extractReleaseNotes(CHANGELOG, CURRENT_VERSION);
+    assert(notes.startsWith('## v' + CURRENT_VERSION), 'titre attendu');
     assert(notes.split('\n').length > 1, 'au moins une ligne de contenu');
 });
 

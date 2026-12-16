@@ -5,7 +5,7 @@
 ## État actuel
 
 - **Répertoire de travail :** `D:\codex\TwVodNoAdsJCed`
-- **Version :** 1.1.11 (commitée `87f42ef`, poussée, tag `v1.1.11` + release GitHub Latest publiée ; asset `twitch-combined.user.js` 150 018 o, sha256 `747816930a4f8e0529bdfa658702a1638ad8c51b78a406a9d1dee565940556d1`)
+- **Version :** 1.1.11 (source unique : fichier `VERSION` ; commitée `87f42ef`, poussée, tag `v1.1.11` + release GitHub Latest publiée ; asset `twitch-combined.user.js` 150 018 o, sha256 `747816930a4f8e0529bdfa658702a1638ad8c51b78a406a9d1dee565940556d1`)
 - **Statut :** build modulaire opérationnel, tous les tests OK
 
 ## Structure (modulaire)
@@ -15,8 +15,13 @@ D:\codex\TwVodNoAdsJCed/
 ├── .gitignore
 ├── .eslintrc.json
 ├── .prettierrc
-├── package.json
-├── build.js                    # Concatène src/ → combined/twitch-combined.user.js
+├── VERSION                     # Source unique de la version userscript (X.Y.Z)
+├── package.json                # Sans champ version (pas de duplication)
+├── build.js                    # Concatène src/ → combined/twitch-combined.user.js (lit VERSION, injecte @version + ourScriptVersion)
+├── scripts/
+│   ├── extract-release-notes.js      # Extrait la section CHANGELOG d'une version
+│   ├── extract-release-notes.test.js # Tests extraction notes de release (12 assertions)
+│   └── version.test.js               # Tests source unique de version (10 assertions, build en dossier temporaire)
 ├── combined/
 │   ├── twitch-combined.user.js # Généré par build.js (à installer dans Tampermonkey)
 │   ├── test-buildVodPlaylist.js # Harness de test Node (133 assertions)
@@ -52,7 +57,9 @@ D:\codex\TwVodNoAdsJCed/
 
 | Commande | Rôle |
 |----------|------|
-| `node build.js` | Regénère `combined/twitch-combined.user.js` depuis `src/` |
+| `node build.js` | Regénère `combined/twitch-combined.user.js` depuis `src/` (version lue dans `VERSION`) |
+| `node scripts/version.test.js` | Vérifie la source unique de version (VERSION, package.json/lock sans version, placeholder, build, badges dynamiques) |
+| `node scripts/extract-release-notes.test.js` | Vérifie l'extraction des notes de release depuis `CHANGELOG.md` |
 | `node --check combined/twitch-combined.user.js` | Vérification syntaxe JS |
 | `node combined/test-buildVodPlaylist.js` | Tests du bypass VOD + portes pubs/VODs + blocage CSAI worker (133 assertions) |
 | `node combined/test-unit.js` | Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest VOD + live + hooks + garde XHR + hookVodAdsDOM complet + worker, panneau stats, removeAdSlotMarkers, hideTwitchAdOverlays — 205 assertions) |
@@ -64,7 +71,7 @@ D:\codex\TwVodNoAdsJCed/
 1. **XMLHttpRequest synchrone** (`worker-utils.js`) : `getWasmWorkerJs` garde la lecture synchrone (nécessaire dans le constructeur `new Worker()` synchrone de Twitch) mais avec gestion d'erreur propre (try/catch, vérification HTTP status, console.error). Ajout de `getWasmWorkerJsAsync` (fetch) pour usages futurs.
 2. **setInterval → MutationObserver** (`ui.js`) : `injectHeaderButtons` utilise maintenant un `MutationObserver` sur `document.documentElement` qui se déconnecte après la première injection réussie, avec timeout de sécurité 10s. Plus de polling toutes les 2s.
 3. **Tests unitaires** (`combined/test-unit.js`) : couverture de `stripAdSegments` (cache, compteur, PREFETCH, AllSegmentsAreAdSegments), `parseAttributes` (CODECS, RESOLUTION, BANDWIDTH, FRAME-RATE), `hookFetch` (picture-by-picture, UpdateDeviceId, passthrough non-GQL).
-4. **CI GitHub Actions** : `.github/workflows/ci.yml` (lint + format + check + 2 harness sur push/PR) et `.github/workflows/release.yml` (vérifie `@version` == tag, build, tests, extrait les notes de `CHANGELOG.md` via `scripts/extract-release-notes.js` avec lien `Full Changelog` vers le tag précédent, release GH avec pièce jointe — plus de `gh release edit` manuel).
+4. **CI GitHub Actions** : `.github/workflows/ci.yml` (lint + format + check + 2 harness + tests scripts sur push/PR) et `.github/workflows/release.yml` (vérifie `VERSION` == tag, build, vérifie `@version` construit == tag, tests, extrait les notes de `CHANGELOG.md` via `scripts/extract-release-notes.js` avec lien `Full Changelog` vers le tag précédent, release GH avec pièce jointe — plus de `gh release edit` manuel).
 5. **JSDoc** : toutes les fonctions publiques des 14 modules `src/` ont des JSDoc complets (@param, @returns, @example, @type).
 
 ## Points d'attention (régressions à éviter)
@@ -77,6 +84,8 @@ D:\codex\TwVodNoAdsJCed/
 6. **Taille du .user.js** : les JSDoc sont inclus dans le fichier généré (95.4 Ko). Acceptable pour Tampermonkey.
 
 ## Correctifs récents
+
+- **Version unifiée dans `VERSION` (source unique)** : `VERSION` (X.Y.Z) est désormais la seule source de la version userscript. `build.js` lit `VERSION`, l'injecte dans `@version` de l'en-tête et remplace le placeholder `__SCRIPT_VERSION__` de `src/main.js` (`ourScriptVersion`), puis vérifie que les deux sont présents dans le fichier généré. `package.json` et `package-lock.json` n'ont plus de champ `version` (npm ci fonctionne sans). Les badges README (FR/EN) utilisent le badge dynamique shields.io `github/v/release` (plus de version en dur). `scripts/extract-release-notes.test.js` lit `VERSION` pour vérifier la section CHANGELOG courante. Nouveau test `scripts/version.test.js` (10 assertions : format VERSION, absence de version dans package.json/package-lock, placeholder dans src/main.js, build réel en dossier temporaire avec injection `@version` + `ourScriptVersion`, échec si VERSION invalide/absent ou placeholder absent, version dans le build courant, badges dynamiques) exécuté par la CI et le workflow Release. Workflow Release : vérifie `VERSION` == tag avant build, puis `@version` construit == tag après build. Pour une release : modifier `VERSION` + ajouter la section `CHANGELOG.md`, puis taguer `vX.Y.Z`.
 
 - **Notes de release automatisées (workflow Release + scripts/extract-release-notes.js)** — commit `dab8085`, poussé sur `origin/master`, CI verte (étape `Test release notes extraction`) : le workflow `.github/workflows/release.yml` extrait désormais la section `## v<version>` de `CHANGELOG.md` via `node scripts/extract-release-notes.js "$TAG" CHANGELOG.md "$PREV_TAG" "$GITHUB_REPOSITORY" > release-notes.md` et la passe à `softprops/action-gh-release@v2` via `body_path` (plus de `generate_release_notes` ni de `gh release edit` manuel). `actions/checkout@v4` utilise `fetch-depth: 0` pour récupérer les tags ; `PREV_TAG` est calculé avec `git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^"` et ajoute la ligne `**Full Changelog**: https://github.com/<repo>/compare/<prev>...v<version>` (omise s'il n'y a pas de tag précédent). Le script échoue (exit 1) si la section est absente ou vide (titre seul rejeté), gère les fins de ligne CRLF et accepte la version avec ou sans préfixe `v`. `release-notes.md` est ajouté au `.gitignore`. Tests automatisés dans `scripts/extract-release-notes.test.js` (version courante de `package.json`, v1.1.11/v1.1.10, préfixe `v`, collision 1.1.1/1.1.10, CRLF, version absente/vide, section vide, lien Full Changelog, tag sans dépôt) exécutés par une étape CI (`Test release notes extraction`). Vérifié localement : extraction v1.1.11 et v1.1.10 identique au contenu publié (au format de ligne vide près), tag précédent `v1.1.10` détecté, version absente → exit 1.
 

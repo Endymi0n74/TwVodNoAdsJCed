@@ -38,3 +38,6 @@ jobs:
 
       - name: Test release notes extraction
         run: node scripts/extract-release-notes.test.js
+
+      - name: Test version single source
+        run: node scripts/version.test.js
