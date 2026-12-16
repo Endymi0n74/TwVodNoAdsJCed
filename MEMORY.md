@@ -5,7 +5,7 @@
 ## État actuel
 
 - **Répertoire de travail :** `D:\codex\TwVodNoAdsJCed`
-- **Version :** 1.1.11 (locale, non commitée/poussée — dernière release publiée : v1.1.10, commit `01d44f3`, tag `v1.1.10`)
+- **Version :** 1.1.11 (commitée `87f42ef`, poussée, tag `v1.1.11` + release GitHub Latest publiée ; asset `twitch-combined.user.js` 150 018 o, sha256 `747816930a4f8e0529bdfa658702a1638ad8c51b78a406a9d1dee565940556d1`)
 - **Statut :** build modulaire opérationnel, tous les tests OK
 
 ## Structure (modulaire)
