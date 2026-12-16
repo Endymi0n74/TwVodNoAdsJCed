@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.9 (2026-12-16)
+- **Compteur « Pub bloquée » fiable** : le log `📺 Pub bloquée — total : N` et `stats.adsBlocked` ne s'incrémentent plus à la simple détection d'une pub (`hasAds && !isStrippingAdSegments`). Le worker envoie désormais `adBlocked: true` uniquement quand une pub est réellement neutralisée (playlist de secours propre sans `AdSignifier`, ou segments pub effectivement bloqués via `HasBlockedAdSegments`). `handleAdBlockBannerMessage()` compte une seule fois par épisode publicitaire et ignore les pubs détectées qui fuitent ; une pub bloquée par le hook VOD reste comptée séparément dans `vodAdsBlocked`
+- **Tests** : `HasBlockedAdSegments` (marqueur seul ≠ segments bloqués), `processM3U8` (pub qui fuit → `adBlocked: false` ; segments strippés → `adBlocked: true` ; backup propre → `adBlocked: true` ; backup encore publiable + stripping OFF → `adBlocked: false`), `handleAdBlockBannerMessage` (détection/leak non comptés, blocage compté une fois, reset en fin de pub), branchement réel `hookWindowWorker` → listener `UpdateAdBlockBanner` (faux Worker)
+
+## v1.1.8 (2026-12-16)
+- **Pubs VOD — nouveau circuit Amazon/Tungsten** : `shouldBlockVodAdRequest()` bloque aussi les hôtes Tungsten (labels contenant `tungsten`, ex. `www.btd-zaz.tq-tungsten.com`, `sq-tungsten-ts-eu.amazon-adsystem.com`, `adsqtungsten.a9.amazon.dev`) et les scripts proxy Twitch `/r/ts/` (`www.twitch.tv/r/ts/...`, `player.twitch.tv/r/ts/...`) sur les pages VOD uniquement
+- **Hook DOM (`hookVodAdsDOM`)** : intercepte les setters `src` de `HTMLScriptElement` / `HTMLIFrameElement` et `Element.prototype.setAttribute` pour rediriger les scripts et iframes pubs VOD (iframe `aax-eu.amazon-adsystem.com/s/iu3`, scripts `www.twitch.tv/r/ts/...`, scripts Tungsten) vers `blocked-vod-ad.invalid` ; les éléments normaux et les pages live ne sont pas touchés
+- **Hook XHR réinstallé** : `hookVodAdsXHR()` mémorise l'`open` natif et pose un garde accesseur sur `XMLHttpRequest.prototype.open` (toute réassignation par Twitch est ré-emballée automatiquement) + vérification périodique `ensureVodAdsXhrHook()` (1 s) si Twitch redéfinit `open` via `Object.defineProperty` ou remplace `open` par une non-fonction ; logs `hookVodAdsXHR réinstallé...`
+- **Tests** : hôtes Tungsten, `/r/ts/` (VOD/embed/live), hook DOM (scripts/iframes, `setAttribute`, éléments normaux, compteur), garde XHR (assignation, `defineProperty`, timer, `open` supprimé/non-fonction)
+
+## v1.1.7 (2026-12-16)
+- **Compteur « Pubs VOD bloquées »** : nouveau champ `vodAdsBlocked` dans `stats` (persisté dans `twitchnosub-stats`, 0 par défaut pour les anciennes sauvegardes), incrémenté dans `shouldBlockVodAdRequest` à chaque requête pub VOD bloquée (`fetch` / `XMLHttpRequest`) avec `saveStats()`
+- **Panneau Stats** : nouvelle ligne « Pubs VOD bloquées » ; `refreshStatsPanel()` met à jour les compteurs en direct si le panneau est ouvert (pubs live, pubs VOD, VODs débloquées)
+- **Console** : le résumé au chargement affiche aussi `📺 Pubs VOD bloquées` ; le log de blocage VOD indique le total VOD
+- **Restauration robuste** : `loadStats()` / `readStat()` normalisent les valeurs de `twitchnosub-stats` (champs absents ou invalides → 0, y compris les anciennes sauvegardes sans `vodAdsBlocked`)
+- **Tests** : assertions ajoutées sur l'incrément de `vodAdsBlocked`, les appels `saveStats()` / `refreshStatsPanel()`, le rendu du panneau, la migration d'ancienne sauvegarde et `logStats()`
+
 ## v1.1.6 (2026-12-16)
 - **Blocage des pubs sur les VODs (replays)** : les pubs VOD sont des pubs côté client (CSAI), absentes du m3u8, donc invisibles du hook worker. Le script bloque désormais, sur les pages VOD uniquement (`/videos/<id>`, `/<chaîne>/v/<id>`, player embarqué `player.twitch.tv/?video=v<id>`), les requêtes vers `edge.ads.twitch.tv` et `amazon-adsystem.com` : `fetch` rejette avec `TypeError('Failed to fetch')` et `XMLHttpRequest.open` redirige vers un hôte `.invalid` (erreur réseau pour le player, qui joue la VOD sans pub)
 - **Respect du toggle pubs** : si « 📺 Blocage pubs » est OFF (`tnsAdsEnabled = false`), les pubs VOD ne sont pas bloquées ; les pages live ne sont pas touchées (chemin vaft inchangé)

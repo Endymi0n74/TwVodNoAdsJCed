@@ -17,10 +17,35 @@
  * Déclarée dans globals.js.
  */
 
+/**
+ * Convertit une valeur de statistique en nombre valide (0 par défaut).
+ *
+ * @param {*} value - Valeur brute issue de localStorage
+ * @returns {number} Nombre >= 0, ou 0 si la valeur est absente/invalide
+ */
+function readStat(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+/**
+ * Restaure les stats depuis localStorage au chargement.
+ * Les champs absents (anciennes sauvegardes sans vodAdsBlocked) ou invalides
+ * prennent la valeur 0.
+ *
+ * @returns {void}
+ */
+function loadStats() {
+    try {
+        const savedStats = JSON.parse(localStorage.getItem('twitchnosub-stats') || '{}');
+        stats.adsBlocked = readStat(savedStats.adsBlocked);
+        stats.vodAdsBlocked = readStat(savedStats.vodAdsBlocked);
+        stats.vodsUnlocked = readStat(savedStats.vodsUnlocked);
+    } catch (e) {}
+}
+
 // Restaure les stats depuis localStorage au chargement
-try {
-    Object.assign(stats, JSON.parse(localStorage.getItem('twitchnosub-stats') || '{}'));
-} catch (e) {}
+loadStats();
 
 /**
  * Persiste les stats dans localStorage.
@@ -40,8 +65,9 @@ function saveStats() {
  */
 function logStats() {
     console.log('%c📊 TwitchNoSub+Ads', 'color:#9146FF;font-weight:bold;font-size:13px');
-    console.log('   📺 Pubs bloquées  : ' + stats.adsBlocked);
-    console.log('   🎬 VODs débloquées : ' + stats.vodsUnlocked);
+    console.log('   📺 Pubs bloquées     : ' + stats.adsBlocked);
+    console.log('   📺 Pubs VOD bloquées : ' + stats.vodAdsBlocked);
+    console.log('   🎬 VODs débloquées   : ' + stats.vodsUnlocked);
 }
 
 /**

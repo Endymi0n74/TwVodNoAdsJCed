@@ -1,7 +1,7 @@
 /* globals window, URL, Request, XMLHttpRequest, console, GQLDeviceID, ClientID,
          AuthorizationHeader, ClientIntegrityHeader, ClientVersion, ClientSession,
          tnsAdsEnabled, ForceAccessTokenPlayerType, postTwitchWorkerMessage, realFetch,
-         twitchWorkers */
+         twitchWorkers, stats, saveStats, refreshStatsPanel */
 
 /**
  * Stocke la référence au fetch d'origine avant écrasement par le hook.
@@ -16,16 +16,49 @@ window.realFetch = window.fetch;
 let vodAdBlockCount = 0;
 
 /**
+ * Hôte `.invalid` (jamais résolu) utilisé pour neutraliser les pubs VOD.
+ * @type {string}
+ */
+const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
+
+/**
+ * Indique si un hôte appartient au circuit pub VOD (edge.ads Twitch, Amazon Ads, Tungsten).
+ *
+ * @param {string} host - Nom d'hôte en minuscules
+ * @returns {boolean} true si l'hôte est un hôte publicitaire VOD
+ */
+function isVodAdHost(host) {
+    return (
+        /(^|\.)edge\.ads\.twitch\.tv$/.test(host) ||
+        /(^|\.)amazon-adsystem\.com$/.test(host) ||
+        host.includes('tungsten')
+    );
+}
+
+/**
+ * Indique si une URL est un script proxy pub Twitch (`/r/ts/...`).
+ *
+ * @param {string} host - Nom d'hôte en minuscules
+ * @param {string} pathname - Chemin de l'URL
+ * @returns {boolean} true si c'est une URL pub servie par Twitch (`/r/ts`)
+ */
+function isTwitchAdProxyUrl(host, pathname) {
+    return /(^|\.)(www\.|player\.)?twitch\.tv$/.test(host) && /^\/r\/ts(\/|$)/.test(pathname);
+}
+
+/**
  * Indique si une requête doit être bloquée sur une page VOD (replay) Twitch.
  *
  * Les pubs des VODs ne sont pas dans le m3u8 (le hook worker ne les voit pas) :
- * le player les demande à part à `edge.ads.twitch.tv` et `amazon-adsystem.com`.
- * Ces requêtes sont bloquées uniquement sur les pages VOD (`/videos/<id>`,
- * `/<chaîne>/v/<id>` et le player embarqué `player.twitch.tv/?video=v<id>`)
- * et seulement si le blocage des pubs est activé (tnsAdsEnabled).
+ * le player les demande à part via CSAI, `edge.ads.twitch.tv`, `amazon-adsystem.com`
+ * ou le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts
+ * proxy `twitch.tv/r/ts/...`, requêtes `tungsten`). Ces requêtes sont bloquées
+ * uniquement sur les pages VOD (`/videos/<id>`, `/<chaîne>/v/<id>` et le player
+ * embarqué `player.twitch.tv/?video=v<id>`) et seulement si le blocage des pubs
+ * est activé (tnsAdsEnabled).
  *
  * @param {string|URL|Request} url - URL de la requête
- * @param {string} transport - 'fetch' ou 'xhr' (pour les logs)
+ * @param {string} transport - 'fetch', 'xhr', 'script' ou 'iframe' (pour les logs)
  * @returns {boolean} true si la requête est une pub VOD à bloquer
  */
 function shouldBlockVodAdRequest(url, transport) {
@@ -40,42 +73,234 @@ function shouldBlockVodAdRequest(url, transport) {
     else if (typeof URL !== 'undefined' && url instanceof URL) raw = url.href;
     else if (typeof Request !== 'undefined' && url instanceof Request) raw = url.url;
     if (!raw) return false;
-    let host = '';
+    let parsed;
     try {
-        host = new URL(raw, loc.href).hostname.toLowerCase();
+        parsed = new URL(raw, loc.href);
     } catch (err) {
         return false;
     }
-    if (!/(^|\.)edge\.ads\.twitch\.tv$/.test(host) && !/(^|\.)amazon-adsystem\.com$/.test(host)) {
+    const host = parsed.hostname.toLowerCase();
+    if (!isVodAdHost(host) && !isTwitchAdProxyUrl(host, parsed.pathname)) {
         return false;
     }
     const n = ++vodAdBlockCount;
+    stats.vodAdsBlocked++;
+    saveStats();
+    refreshStatsPanel();
     if (n === 1 || n % 10 === 0) {
-        console.log('[TwVodNoAdsJCed] Pub VOD bloquée (' + transport + ') #' + n + ' — ' + host);
+        console.log(
+            '[TwVodNoAdsJCed] Pub VOD bloquée (' +
+                transport +
+                ') #' +
+                n +
+                ' — ' +
+                host +
+                ' — total VOD : ' +
+                stats.vodAdsBlocked
+        );
     }
+    return true;
+}
+
+/**
+ * Hook DOM : neutralise les scripts et iframes du circuit pub VOD
+ * (Amazon Ads, Tungsten, scripts proxy Twitch `/r/ts/`).
+ *
+ * Twitch injecte ces éléments dynamiquement : on remplace leur URL par un hôte
+ * `.invalid` (même méthode que le hook XHR) via les setters `src` et `setAttribute`.
+ *
+ * @returns {void}
+ */
+function hookVodAdsDOM() {
+    if (window.__twVodAdsDOMHooked) return;
+    window.__twVodAdsDOMHooked = true;
+
+    /**
+     * Retourne l'URL à charger (origine ou `.invalid` si c'est une pub VOD).
+     *
+     * @param {string} url - URL demandée
+     * @param {string} transport - Type d'élément ('script' | 'iframe')
+     * @returns {string} URL d'origine ou URL bloquée
+     */
+    function filterUrl(url, transport) {
+        return shouldBlockVodAdRequest(url, transport) ? VOD_AD_BLOCKED_URL : url;
+    }
+
+    /**
+     * Remplace le setter `src` d'un prototype d'élément HTML.
+     *
+     * @param {Object} proto - Prototype (HTMLScriptElement / HTMLIFrameElement)
+     * @param {string} transport - Type d'élément
+     * @returns {void}
+     */
+    function wrapSrcProperty(proto, transport) {
+        if (!proto) return;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'src');
+        if (!desc || typeof desc.set !== 'function' || !desc.configurable) return;
+        Object.defineProperty(proto, 'src', {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function (value) {
+                desc.set.call(this, filterUrl(String(value), transport));
+            }
+        });
+    }
+
+    try {
+        if (window.HTMLScriptElement) {
+            wrapSrcProperty(window.HTMLScriptElement.prototype, 'script');
+        }
+        if (window.HTMLIFrameElement) {
+            wrapSrcProperty(window.HTMLIFrameElement.prototype, 'iframe');
+        }
+        if (window.Element && window.Element.prototype && window.Element.prototype.setAttribute) {
+            const realSetAttribute = window.Element.prototype.setAttribute;
+            window.Element.prototype.setAttribute = function (name, value) {
+                if (typeof name === 'string' && name.toLowerCase() === 'src') {
+                    const tag = this && this.tagName ? String(this.tagName).toLowerCase() : '';
+                    if (tag === 'script' || tag === 'iframe') {
+                        return realSetAttribute.call(this, name, filterUrl(String(value), tag));
+                    }
+                }
+                return realSetAttribute.apply(this, arguments);
+            };
+        }
+    } catch (err) {
+        console.log('[TwVodNoAdsJCed] Erreur hookVodAdsDOM: ' + err);
+    }
+}
+
+/**
+ * Fabrique un wrapper de XMLHttpRequest.open qui bloque les pubs VOD.
+ *
+ * @param {Function} realOpen - open réel (natif ou wrapper Twitch)
+ * @returns {Function} open wrappé (marqueur `__twVodAdsHooked`)
+ */
+function wrapVodAdsXhrOpen(realOpen) {
+    if (typeof realOpen !== 'function') return null;
+    if (realOpen.__twVodAdsHooked) return realOpen;
+    const wrappedOpen = function (method, url) {
+        if (shouldBlockVodAdRequest(url, 'xhr')) {
+            arguments[1] = VOD_AD_BLOCKED_URL;
+        }
+        return realOpen.apply(this, arguments);
+    };
+    wrappedOpen.__twVodAdsHooked = true;
+    return wrappedOpen;
+}
+
+/**
+ * Wrapper XHR actif (retourné par le garde `open`).
+ * @type {Function|null}
+ */
+let vodAdsXhrWrappedOpen = null;
+
+/**
+ * `open` natif d'origine, conservé comme secours si `open` est supprimé ou
+ * remplacé par une non-fonction.
+ * @type {Function|null}
+ */
+let vodAdsXhrNativeOpen = null;
+
+/**
+ * Timer du garde XHR (vérifie que Twitch n'a pas remplacé `open`).
+ * @type {*}
+ */
+let vodAdsXhrGuardTimer = null;
+
+/**
+ * Indique qu'une erreur du garde XHR a déjà été journalisée (évite le spam
+ * toutes les secondes par le timer).
+ * @type {boolean}
+ */
+let vodAdsXhrGuardFailed = false;
+
+/**
+ * Installe un garde sur `XMLHttpRequest.prototype.open` : toute réassignation
+ * de `open` (Twitch remplace la méthode après le démarrage) est ré-emballée
+ * automatiquement au lieu d'écraser notre hook. Si `defineProperty` échoue, le
+ * wrapper est posé par assignation simple.
+ *
+ * @returns {void}
+ */
+function installVodAdsXhrGuard() {
+    if (!vodAdsXhrWrappedOpen) return;
+    try {
+        Object.defineProperty(XMLHttpRequest.prototype, 'open', {
+            configurable: true,
+            enumerable: true,
+            get: function () {
+                return vodAdsXhrWrappedOpen;
+            },
+            set: function (fn) {
+                if (typeof fn !== 'function') return;
+                if (fn === vodAdsXhrWrappedOpen || fn.__twVodAdsHooked) {
+                    vodAdsXhrWrappedOpen = fn;
+                } else {
+                    vodAdsXhrWrappedOpen = wrapVodAdsXhrOpen(fn);
+                    console.log('[TwVodNoAdsJCed] hookVodAdsXHR réinstallé (open remplacé par Twitch)');
+                }
+            }
+        });
+        vodAdsXhrGuardFailed = false;
+    } catch (err) {
+        if (!vodAdsXhrGuardFailed) {
+            vodAdsXhrGuardFailed = true;
+            console.log('[TwVodNoAdsJCed] Erreur garde XHR: ' + err);
+        }
+        try {
+            XMLHttpRequest.prototype.open = vodAdsXhrWrappedOpen;
+        } catch (err2) {
+            // open non modifiable : le wrapper ne peut pas être installé
+        }
+    }
+}
+
+/**
+ * Vérifie que `XMLHttpRequest.prototype.open` est toujours notre wrapper et le
+ * réinstalle si Twitch l'a remplacé (ex: via Object.defineProperty, qui
+ * contourne le garde accesseur), ou si `open` a été supprimé / remplacé par
+ * une non-fonction (retour à l'`open` natif mémorisé).
+ *
+ * @returns {boolean} true si le hook a été réinstallé
+ */
+function ensureVodAdsXhrHook() {
+    const current = XMLHttpRequest.prototype.open;
+    if (typeof current === 'function' && current.__twVodAdsHooked) return false;
+    const base = typeof current === 'function' ? current : vodAdsXhrNativeOpen;
+    const wrapped = wrapVodAdsXhrOpen(base);
+    if (!wrapped) return false;
+    vodAdsXhrWrappedOpen = wrapped;
+    installVodAdsXhrGuard();
+    console.log('[TwVodNoAdsJCed] hookVodAdsXHR réinstallé après remplacement par Twitch');
     return true;
 }
 
 /**
  * Hook XMLHttpRequest sur le contexte page pour bloquer les pubs VOD.
  *
- * Twitch demande ses pubs VOD en XHR. On redirige la requête vers un hôte
- * `.invalid` (jamais résolu) : le player reçoit une erreur réseau ordinaire
- * et joue la VOD sans pub.
+ * Twitch demande ses pubs VOD en XHR et remplace `XMLHttpRequest.prototype.open`
+ * après le démarrage du script : on redirige la requête pub vers un hôte
+ * `.invalid` et on pose un garde accesseur + une vérification périodique pour
+ * que le hook survive au remplacement.
  *
  * @returns {void}
  */
 function hookVodAdsXHR() {
-    if (XMLHttpRequest.prototype.open.__twVodAdsHooked) return;
-    const realOpen = XMLHttpRequest.prototype.open;
-    const wrappedOpen = function (method, url) {
-        if (shouldBlockVodAdRequest(url, 'xhr')) {
-            arguments[1] = 'https://blocked-vod-ad.invalid/';
-        }
-        return realOpen.apply(this, arguments);
-    };
-    wrappedOpen.__twVodAdsHooked = true;
-    XMLHttpRequest.prototype.open = wrappedOpen;
+    const current = XMLHttpRequest.prototype.open;
+    if (typeof current === 'function' && current.__twVodAdsHooked) {
+        return;
+    }
+    const base = typeof current === 'function' ? current : vodAdsXhrNativeOpen;
+    if (!base) return;
+    if (!vodAdsXhrNativeOpen) vodAdsXhrNativeOpen = base;
+    vodAdsXhrWrappedOpen = wrapVodAdsXhrOpen(base);
+    if (!vodAdsXhrWrappedOpen) return;
+    installVodAdsXhrGuard();
+    if (!vodAdsXhrGuardTimer && typeof setInterval === 'function') {
+        vodAdsXhrGuardTimer = setInterval(ensureVodAdsXhrHook, 1000);
+    }
 }
 
 /**

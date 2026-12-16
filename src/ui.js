@@ -46,6 +46,24 @@ function injectStyles() {
 }
 
 /**
+ * Met à jour les compteurs affichés dans le panneau stats s'il est ouvert.
+ *
+ * @returns {void}
+ */
+function refreshStatsPanel() {
+    const panel = document.getElementById('tns-panel');
+    if (!panel) {
+        return;
+    }
+    ['adsBlocked', 'vodAdsBlocked', 'vodsUnlocked'].forEach(function (key) {
+        const el = panel.querySelector('[data-stat="' + key + '"]');
+        if (el) {
+            el.textContent = stats[key];
+        }
+    });
+}
+
+/**
  * Ouvre/ferme le panneau déroulant des stats et toggles.
  * Positionné sous le bouton 📊 Stats.
  *
@@ -66,10 +84,13 @@ function toggleStatsPanel() {
     panel.className = 'tns-panel';
     panel.innerHTML =
         '<div class="tns-p-title">📊 TwitchNoSub+Ads</div>' +
-        '<div class="tns-p-stats"><span>Pubs bloquées</span><b>' +
+        '<div class="tns-p-stats"><span>Pubs bloquées</span><b data-stat="adsBlocked">' +
         stats.adsBlocked +
         '</b></div>' +
-        '<div class="tns-p-stats"><span>VODs débloquées</span><b>' +
+        '<div class="tns-p-stats"><span>Pubs VOD bloquées</span><b data-stat="vodAdsBlocked">' +
+        stats.vodAdsBlocked +
+        '</b></div>' +
+        '<div class="tns-p-stats"><span>VODs débloquées</span><b data-stat="vodsUnlocked">' +
         stats.vodsUnlocked +
         '</b></div>' +
         '<div class="tns-p-sep"></div>' +

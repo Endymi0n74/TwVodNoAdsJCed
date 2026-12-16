@@ -8,7 +8,11 @@
  *   - stripAdSegments (suppression des segments pub dans un m3u8)
  *   - parseAttributes (parsing des attributs #EXT-X-STREAM-INF)
  *   - hookFetch (filtrage des requêtes GQL : device ID, player type, picture-by-picture)
- *   - shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com)
+ *   - shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com / Tungsten / /r/ts/)
+ *   - hookVodAdsXHR + garde anti-remplacement (Twitch écrase XMLHttpRequest.prototype.open)
+ *   - hookVodAdsDOM (scripts / iframes pubs VOD)
+ *   - processM3U8 + handleAdBlockBannerMessage (compteur pubs réellement bloquées)
+ *   - panneau stats et persistance (vodAdsBlocked, loadStats, logStats)
  *
  * Usage : node combined/test-unit.js
  */
@@ -40,8 +44,11 @@ function assert(cond, msg) {
 
 // ─── Extraction de fonction par nom (accolades appariées) ───
 function extractFunction(src, name) {
-    const start = src.indexOf('function ' + name + '(');
+    let start = src.indexOf('function ' + name + '(');
     if (start === -1) throw new Error('function ' + name + ' introuvable dans le script');
+    if (start >= 6 && src.slice(start - 6, start) === 'async ') {
+        start -= 6;
+    }
     let depth = 0;
     let i = src.indexOf('{', start);
     for (; i < src.length; i++) {
@@ -91,6 +98,7 @@ console.log('\n▶ stripAdSegments');
     assert(!cache.has('seg-live.ts'), 'segment live pas dans le cache');
     assert(streamInfo.NumStrippedAdSegments === 1, 'compteur incrémenté (1)');
     assert(streamInfo.IsStrippingAdSegments === true, 'flag IsStrippingAdSegments = true');
+    assert(streamInfo.HasBlockedAdSegments === true, 'flag HasBlockedAdSegments = true (segment pub bloqué)');
     assert(!result.includes('#EXT-X-TWITCH-PREFETCH:'), 'ligne PREFETCH vidée');
 
     // Test avec AllSegmentsAreAdSegments = true : même les segments ,live sont mis en cache
@@ -101,6 +109,14 @@ console.log('\n▶ stripAdSegments');
     assert(cache.has('seg-live.ts'), 'segment live dans le cache (AllSegments=true)');
     assert(cache.has('ad-segment.ts'), 'segment pub dans le cache (AllSegments=true)');
     assert(streamInfo.NumStrippedAdSegments === 2, 'compteur = 2 (live + ad)');
+
+    // Marqueur AdSignifier seul, sans segment pub mis en cache : pas un blocage réel
+    setAllSegments(false);
+    cache.clear();
+    streamInfo.NumStrippedAdSegments = 0;
+    stripAdSegments('#EXTM3U\n#EXTINF:2,live\nseg-live.ts\n#EXT-X-TWITCH-AD-URL="stitched"\n', false, streamInfo);
+    assert(streamInfo.IsStrippingAdSegments === true, 'marqueur seul : IsStrippingAdSegments = true');
+    assert(streamInfo.HasBlockedAdSegments === false, 'marqueur seul : HasBlockedAdSegments = false');
 
     // Test nettoyage cache : entrées > 120s supprimées
     cache.set('old-seg.ts', Date.now() - 200000);
@@ -188,45 +204,113 @@ async function testHookFetch() {
     assert(r.status === 200, 'requête non-GQL passe normalement');
 }
 
-// ─── 4. shouldBlockVodAdRequest (pubs VOD : edge.ads.twitch.tv / amazon-adsystem.com) ───
+// ─── 4. shouldBlockVodAdRequest (pubs VOD : edge.ads/amazon/Tungsten/r/ts) ───
 console.log('\n▶ shouldBlockVodAdRequest');
 (function() {
-    const src = extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest');
+    const src = [
+        extractFunction(SCRIPT_SRC, 'isVodAdHost'),
+        extractFunction(SCRIPT_SRC, 'isTwitchAdProxyUrl'),
+        extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest')
+    ].join('\n');
     function makeBlocker({ pathname, hostname, search, ads }) {
         const sandboxCode = `
             let tnsAdsEnabled = ${ads};
             let vodAdBlockCount = 0;
+            const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+            let saveCalls = 0;
+            let refreshCalls = 0;
+            const saveStats = () => { saveCalls++; };
+            const refreshStatsPanel = () => { refreshCalls++; };
             const console = { log: () => {} };
             const window = { location: { pathname: ${JSON.stringify(pathname)}, hostname: ${JSON.stringify(hostname)}, search: ${JSON.stringify(search || '')}, href: 'https://www.twitch.tv' + ${JSON.stringify(pathname)} + ${JSON.stringify(search || '')} } };
             ${src}
-            return shouldBlockVodAdRequest;
+            return { shouldBlockVodAdRequest, stats, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls };
         `;
         return new Function(sandboxCode)();
     }
     const vodPage = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: true });
-    assert(vodPage('https://edge.ads.twitch.tv/2018-01-01/3p/ads?bp=preroll', 'fetch') === true, 'edge.ads.twitch.tv bloqué sur /videos/<id>');
-    assert(vodPage('https://s.amazon-adsystem.com/ads', 'xhr') === true, 'amazon-adsystem.com bloqué sur /videos/<id>');
-    assert(vodPage('https://usher.ttvnw.net/vod/123.m3u8', 'fetch') === false, 'usher non bloqué');
-    assert(vodPage('https://example.com/?r=edge.ads.twitch.tv', 'fetch') === false, 'hôte inconnu non bloqué (pas de sous-chaîne)');
+    assert(vodPage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/2018-01-01/3p/ads?bp=preroll', 'fetch') === true, 'edge.ads.twitch.tv bloqué sur /videos/<id>');
+    assert(vodPage.stats.vodAdsBlocked === 1, 'compteur vodAdsBlocked incrémenté (1)');
+    assert(vodPage.getSaveCalls() === 1, 'saveStats appelé après blocage');
+    assert(vodPage.getRefreshCalls() === 1, 'refreshStatsPanel appelé après blocage');
+    assert(vodPage.shouldBlockVodAdRequest('https://s.amazon-adsystem.com/ads', 'xhr') === true, 'amazon-adsystem.com bloqué sur /videos/<id>');
+    assert(vodPage.stats.vodAdsBlocked === 2, 'compteur vodAdsBlocked = 2 après 2 pubs bloquées');
+    assert(vodPage.shouldBlockVodAdRequest('https://usher.ttvnw.net/vod/123.m3u8', 'fetch') === false, 'usher non bloqué');
+    assert(vodPage.shouldBlockVodAdRequest('https://example.com/?r=edge.ads.twitch.tv', 'fetch') === false, 'hôte inconnu non bloqué (pas de sous-chaîne)');
+    assert(vodPage.stats.vodAdsBlocked === 2, 'compteur inchangé pour requêtes non pub');
 
     const channelVodPage = makeBlocker({ pathname: '/somechannel/v/1234567890', hostname: 'www.twitch.tv', ads: true });
-    assert(channelVodPage('https://edge.ads.twitch.tv/ads', 'fetch') === true, '/<chaîne>/v/<id> : pub VOD bloquée');
+    assert(channelVodPage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === true, '/<chaîne>/v/<id> : pub VOD bloquée');
 
     const livePage = makeBlocker({ pathname: '/somechannel', hostname: 'www.twitch.tv', ads: true });
-    assert(livePage('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'page live : pas de blocage CSAI (chemin vaft inchangé)');
+    assert(livePage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'page live : pas de blocage CSAI (chemin vaft inchangé)');
+    assert(livePage.stats.vodAdsBlocked === 0, 'page live : compteur VOD non incrémenté');
 
     const embedPage = makeBlocker({ pathname: '/', hostname: 'player.twitch.tv', search: '?video=v1234567890', ads: true });
-    assert(embedPage('https://edge.ads.twitch.tv/ads', 'fetch') === true, 'player embarqué ?video=v<id> : pub VOD bloquée');
+    assert(embedPage.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === true, 'player embarqué ?video=v<id> : pub VOD bloquée');
 
     const adsOff = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: false });
-    assert(adsOff('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'blocage pubs OFF : pub VOD non bloquée');
+    assert(adsOff.shouldBlockVodAdRequest('https://edge.ads.twitch.tv/ads', 'fetch') === false, 'blocage pubs OFF : pub VOD non bloquée');
+    assert(adsOff.stats.vodAdsBlocked === 0, 'blocage pubs OFF : compteur VOD non incrémenté');
+
+    const adCircuitPage = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: true });
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest('https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent', 'fetch') === true,
+        'Tungsten (tq-tungsten.com) bloqué sur /videos/<id>'
+    );
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest('https://tungsten-service.prod.eu.adsqtungsten.a9.amazon.dev/csm/', 'fetch') === true,
+        'Tungsten (adsqtungsten) bloqué sur /videos/<id>'
+    );
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest('https://www.twitch.tv/r/ts/?s=abc', 'script') === true,
+        'script proxy Twitch /r/ts/?s= bloqué sur /videos/<id>'
+    );
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest(
+            'https://www.twitch.tv/r/ts/rs/tq-forensics/adforensics_basicv3.js?x=1',
+            'script'
+        ) === true,
+        'script proxy Twitch /r/ts/rs/... bloqué sur /videos/<id>'
+    );
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest('https://www.twitch.tv/r/tsfoo.js', 'script') === false,
+        'chemin Twitch /r/tsfoo non bloqué'
+    );
+    assert(
+        adCircuitPage.shouldBlockVodAdRequest('https://www.twitch.tv/videos/1234567890', 'fetch') === false,
+        'URL Twitch normale non bloquée'
+    );
+    assert(adCircuitPage.stats.vodAdsBlocked === 4, 'compteur : 4 pubs du circuit Amazon/Tungsten bloquées');
+
+    assert(
+        livePage.shouldBlockVodAdRequest('https://www.twitch.tv/r/ts/?s=abc', 'script') === false,
+        'page live : script /r/ts non bloqué'
+    );
+    assert(
+        livePage.shouldBlockVodAdRequest('https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent', 'fetch') === false,
+        'page live : requête Tungsten non bloquée'
+    );
+    assert(livePage.stats.vodAdsBlocked === 0, 'page live : compteur toujours à 0');
+
+    assert(
+        embedPage.shouldBlockVodAdRequest('https://player.twitch.tv/r/ts/ads.js', 'script') === true,
+        'player embarqué : script /r/ts bloqué'
+    );
 })();
 
 // ─── 5. Intégration : hookFetch rejette les pubs VOD + hookVodAdsXHR redirige ───
 async function testVodAdHooks() {
     console.log('\n▶ hookFetch + hookVodAdsXHR (pubs VOD)');
     const fetchSrc = extractFunction(SCRIPT_SRC, 'hookFetch');
-    const blockSrc = extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest');
+    const blockSrc = [
+        extractFunction(SCRIPT_SRC, 'isVodAdHost'),
+        extractFunction(SCRIPT_SRC, 'isTwitchAdProxyUrl'),
+        extractFunction(SCRIPT_SRC, 'shouldBlockVodAdRequest')
+    ].join('\n');
+    const wrapXhrSrc = extractFunction(SCRIPT_SRC, 'wrapVodAdsXhrOpen');
+    const guardSrc = extractFunction(SCRIPT_SRC, 'installVodAdsXhrGuard');
+    const ensureXhrSrc = extractFunction(SCRIPT_SRC, 'ensureVodAdsXhrHook');
     const xhrSrc = extractFunction(SCRIPT_SRC, 'hookVodAdsXHR');
     const sandboxCode = `
         let GQLDeviceID = null;
@@ -237,6 +321,16 @@ async function testVodAdHooks() {
         let tnsAdsEnabled = true;
         let vodAdBlockCount = 0;
         let ForceAccessTokenPlayerType = 'popout';
+        const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+        let saveCalls = 0;
+        const saveStats = () => { saveCalls++; };
+        const refreshStatsPanel = () => {};
+        const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
+        const setInterval = () => 1;
+        let vodAdsXhrWrappedOpen = null;
+        let vodAdsXhrNativeOpen = null;
+        let vodAdsXhrGuardTimer = null;
+        let vodAdsXhrGuardFailed = false;
         const postTwitchWorkerMessage = () => {};
         const console = { log: () => {} };
         const realFetch = (url, init) => new Response('ok', { status: 200 });
@@ -250,13 +344,16 @@ async function testVodAdHooks() {
         XMLHttpRequest.prototype.open = function (method, url) { xhrOpened.push(url); };
         ${blockSrc}
         ${fetchSrc}
+        ${wrapXhrSrc}
+        ${guardSrc}
+        ${ensureXhrSrc}
         ${xhrSrc}
         hookFetch();
         hookVodAdsXHR();
         hookVodAdsXHR();
-        return { hookedFetch: window.fetch, xhrOpened, MockXHR: XMLHttpRequest, setAds: (v) => { tnsAdsEnabled = v; } };
+        return { hookedFetch: window.fetch, xhrOpened, MockXHR: XMLHttpRequest, stats, getSaveCalls: () => saveCalls, setAds: (v) => { tnsAdsEnabled = v; } };
     `;
-    const { hookedFetch, xhrOpened, MockXHR, setAds } = new Function(sandboxCode)();
+    const { hookedFetch, xhrOpened, MockXHR, stats, getSaveCalls, setAds } = new Function(sandboxCode)();
 
     let error = null;
     try {
@@ -268,9 +365,12 @@ async function testVodAdHooks() {
         error instanceof TypeError && error.message === 'Failed to fetch',
         'fetch : pub VOD rejetée (TypeError Failed to fetch)'
     );
+    assert(stats.vodAdsBlocked === 1, 'fetch : compteur vodAdsBlocked = 1');
+    assert(getSaveCalls() === 1, 'fetch : saveStats appelé');
 
     const okResp = await hookedFetch('https://usher.ttvnw.net/vod/123.m3u8', {});
     assert(okResp.status === 200, 'fetch : requête non pub passe normalement sur page VOD');
+    assert(stats.vodAdsBlocked === 1, 'fetch : compteur inchangé pour requête non pub');
 
     const xhr = new MockXHR();
     xhr.open('GET', 'https://edge.ads.twitch.tv/ads?bp=midroll');
@@ -278,6 +378,7 @@ async function testVodAdHooks() {
         xhrOpened[xhrOpened.length - 1] === 'https://blocked-vod-ad.invalid/',
         'xhr : pub VOD redirigée vers .invalid'
     );
+    assert(stats.vodAdsBlocked === 2, 'xhr : compteur vodAdsBlocked = 2');
 
     xhr.open('GET', 'https://gql.twitch.tv/gql');
     assert(xhrOpened[xhrOpened.length - 1] === 'https://gql.twitch.tv/gql', 'xhr : requête normale inchangée');
@@ -287,12 +388,643 @@ async function testVodAdHooks() {
     setAds(false);
     const offResp = await hookedFetch('https://edge.ads.twitch.tv/ads', {});
     assert(offResp.status === 200, 'fetch : toggle pubs OFF → pub VOD non bloquée');
+    assert(stats.vodAdsBlocked === 2, 'fetch : toggle pubs OFF → compteur inchangé');
+}
+
+// ─── 6. Panneau stats : ligne Pubs VOD bloquées + rafraîchissement en direct ───
+function testStatsPanel() {
+    console.log('\n▶ Panneau stats (compteur pubs VOD)');
+    const refreshSrc = extractFunction(SCRIPT_SRC, 'refreshStatsPanel');
+    const toggleSrc = extractFunction(SCRIPT_SRC, 'toggleStatsPanel');
+    const sandboxCode = `
+        const stats = { adsBlocked: 3, vodAdsBlocked: 5, vodsUnlocked: 2 };
+        let tnsAdsEnabled = true;
+        let tnsVodsEnabled = true;
+        const localStorage = { setItem() {} };
+        const applyFeatureFlag = () => {};
+        const panelState = { el: null, values: {} };
+        const statsBtn = { getBoundingClientRect: () => ({ bottom: 40, left: 100 }) };
+        function makePanel() {
+            return {
+                style: {},
+                innerHTML: '',
+                addEventListener() {},
+                remove() { panelState.el = null; },
+                querySelector(sel) {
+                    const m = sel.match(/data-stat="(\\w+)"/);
+                    if (!m) return null;
+                    const key = m[1];
+                    return {
+                        get textContent() { return panelState.values[key]; },
+                        set textContent(v) { panelState.values[key] = v; }
+                    };
+                }
+            };
+        }
+        const document = {
+            getElementById(id) {
+                if (id === 'tns-panel') return panelState.el;
+                if (id === 'tns-hstats') return statsBtn;
+                return null;
+            },
+            createElement() { return makePanel(); },
+            body: {
+                appendChild(el) {
+                    panelState.el = el;
+                    panelState.values = { adsBlocked: 3, vodAdsBlocked: 5, vodsUnlocked: 2 };
+                }
+            }
+        };
+        ${refreshSrc}
+        ${toggleSrc}
+        return { toggleStatsPanel, refreshStatsPanel, stats, panelState };
+    `;
+    const { toggleStatsPanel, refreshStatsPanel, stats, panelState } = new Function(sandboxCode)();
+
+    toggleStatsPanel();
+    const html = panelState.el ? panelState.el.innerHTML : '';
+    assert(html.includes('Pubs VOD bloquées'), 'panneau : ligne « Pubs VOD bloquées » présente');
+    assert(
+        html.includes('<span>Pubs VOD bloquées</span><b data-stat="vodAdsBlocked">5</b>'),
+        'panneau : compteur VOD affiché (5)'
+    );
+    assert(html.includes('Pubs bloquées') && html.includes('VODs débloquées'), 'panneau : autres compteurs présents');
+
+    stats.vodAdsBlocked = 9;
+    refreshStatsPanel();
+    assert(panelState.values.vodAdsBlocked === 9, 'refreshStatsPanel : compteur VOD mis à jour en direct (9)');
+
+    toggleStatsPanel();
+    assert(panelState.el === null, 'panneau : se referme au second clic');
+    let noThrow = true;
+    try {
+        refreshStatsPanel();
+    } catch (e) {
+        noThrow = false;
+    }
+    assert(noThrow, 'refreshStatsPanel : sans effet si le panneau est fermé');
+}
+
+// ─── 7. Stats persistées : migration ancienne sauvegarde + résumé console ───
+function testStatsPersistenceAndLog() {
+    console.log('\n▶ loadStats + logStats');
+    const readSrc = extractFunction(SCRIPT_SRC, 'readStat');
+    const loadSrc = extractFunction(SCRIPT_SRC, 'loadStats');
+    const logSrc = extractFunction(SCRIPT_SRC, 'logStats');
+    const sandboxCode = `
+        const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+        let stored = JSON.stringify({ adsBlocked: 3, vodsUnlocked: 2 });
+        const localStorage = { getItem: () => stored };
+        const logs = [];
+        const console = { log: (...args) => logs.push(args.join(' ')) };
+        ${readSrc}
+        ${loadSrc}
+        ${logSrc}
+        return { stats, loadStats, logStats, logs, setStored: (v) => { stored = v; } };
+    `;
+    const { stats, loadStats, logStats, logs, setStored } = new Function(sandboxCode)();
+
+    loadStats();
+    assert(stats.adsBlocked === 3 && stats.vodsUnlocked === 2, 'loadStats : anciennes stats restaurées');
+    assert(stats.vodAdsBlocked === 0, 'loadStats : ancienne sauvegarde sans vodAdsBlocked → 0');
+
+    setStored(JSON.stringify({ adsBlocked: '4', vodAdsBlocked: '7', vodsUnlocked: null }));
+    loadStats();
+    assert(stats.adsBlocked === 4 && stats.vodAdsBlocked === 7, 'loadStats : valeurs numériques (chaînes) restaurées');
+    assert(stats.vodsUnlocked === 0, 'loadStats : valeur invalide (null) → 0');
+
+    setStored(JSON.stringify({ adsBlocked: -2, vodAdsBlocked: 'abc', vodsUnlocked: 1 }));
+    loadStats();
+    assert(stats.adsBlocked === 0 && stats.vodAdsBlocked === 0, 'loadStats : valeurs négative/non numérique → 0');
+
+    logs.length = 0;
+    logStats();
+    const out = logs.join('\n');
+    assert(out.includes('Pubs VOD bloquées : 0'), 'logStats : ligne Pubs VOD bloquées affichée');
+    assert(out.includes('Pubs bloquées') && out.includes('VODs débloquées'), 'logStats : autres compteurs affichés');
+}
+
+// ─── 8. Garde XHR : réinstallation après remplacement par Twitch ───
+function testVodAdsXhrGuard() {
+    console.log('\n▶ hookVodAdsXHR (garde anti-remplacement)');
+    const funcs = [
+        'isVodAdHost',
+        'isTwitchAdProxyUrl',
+        'shouldBlockVodAdRequest',
+        'wrapVodAdsXhrOpen',
+        'installVodAdsXhrGuard',
+        'ensureVodAdsXhrHook',
+        'hookVodAdsXHR'
+    ]
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const sandboxCode = `
+        let tnsAdsEnabled = true;
+        let vodAdBlockCount = 0;
+        const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
+        const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+        const saveStats = () => {};
+        const refreshStatsPanel = () => {};
+        const logs = [];
+        const console = { log: (...args) => logs.push(args.join(' ')) };
+        const window = { location: { pathname: '/videos/1234567890', hostname: 'www.twitch.tv', search: '', href: 'https://www.twitch.tv/videos/1234567890' } };
+        let vodAdsXhrWrappedOpen = null;
+        let vodAdsXhrNativeOpen = null;
+        let vodAdsXhrGuardTimer = null;
+        let vodAdsXhrGuardFailed = false;
+        let intervalFn = null;
+        let intervalMs = null;
+        const setInterval = (fn, ms) => { intervalFn = fn; intervalMs = ms; return 42; };
+        const opened = [];
+        function XMLHttpRequest() {}
+        XMLHttpRequest.prototype.open = function (method, url) { opened.push(url); };
+        ${funcs}
+        hookVodAdsXHR();
+        return { MockXHR: XMLHttpRequest, opened, logs, ensureVodAdsXhrHook, getIntervalFn: () => intervalFn, getIntervalMs: () => intervalMs };
+    `;
+    const { MockXHR, opened, logs, ensureVodAdsXhrHook, getIntervalFn, getIntervalMs } = new Function(sandboxCode)();
+    assert(
+        typeof getIntervalFn() === 'function' && getIntervalMs() === 1000,
+        'garde : timer ensureVodAdsXhrHook enregistré (1 s)'
+    );
+
+    let xhr = new MockXHR();
+    xhr.open('GET', 'https://edge.ads.twitch.tv/ads');
+    assert(opened[opened.length - 1] === 'https://blocked-vod-ad.invalid/', 'xhr : pub bloquée après hook initial');
+
+    // Twitch remplace open par simple assignation
+    MockXHR.prototype.open = function (method, url) {
+        opened.push('twitch:' + url);
+    };
+    assert(MockXHR.prototype.open.__twVodAdsHooked === true, 'garde : assignation Twitch ré-emballée automatiquement');
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://edge.ads.twitch.tv/ads?bp=preroll');
+    assert(
+        opened[opened.length - 1] === 'twitch:https://blocked-vod-ad.invalid/',
+        'garde : pub toujours bloquée après assignation'
+    );
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://gql.twitch.tv/gql');
+    assert(opened[opened.length - 1] === 'twitch:https://gql.twitch.tv/gql', 'garde : requête normale inchangée après assignation');
+
+    // Twitch remplace open via Object.defineProperty (contourne le setter)
+    Object.defineProperty(MockXHR.prototype, 'open', {
+        value: function (method, url) {
+            opened.push('twitch2:' + url);
+        },
+        writable: true,
+        configurable: true,
+        enumerable: true
+    });
+    const reinstalled = getIntervalFn()();
+    assert(reinstalled === true, 'timer : détecte le remplacement par defineProperty');
+    assert(
+        logs.some((l) => l.includes('hookVodAdsXHR réinstallé')),
+        'ensureVodAdsXhrHook : log de réinstallation'
+    );
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent');
+    assert(
+        opened[opened.length - 1] === 'twitch2:https://blocked-vod-ad.invalid/',
+        'garde : requête Tungsten bloquée après réinstallation'
+    );
+    assert(MockXHR.prototype.open.__twVodAdsHooked === true, 'garde : marqueur présent après réinstallation');
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://usher.ttvnw.net/vod/1.m3u8');
+    assert(
+        opened[opened.length - 1] === 'twitch2:https://usher.ttvnw.net/vod/1.m3u8',
+        'garde : requête normale inchangée après réinstallation'
+    );
+
+    // Twitch supprime open (non-fonction) : retour à l'open natif mémorisé
+    Object.defineProperty(MockXHR.prototype, 'open', {
+        value: undefined,
+        writable: true,
+        configurable: true
+    });
+    const restored = ensureVodAdsXhrHook();
+    assert(restored === true, "garde : open supprimé → hook réinstallé via l'open natif");
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://edge.ads.twitch.tv/ads?bp=preroll');
+    assert(
+        opened[opened.length - 1] === 'https://blocked-vod-ad.invalid/',
+        'garde : pub toujours bloquée après restauration de l\'open natif'
+    );
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://gql.twitch.tv/gql');
+    assert(opened[opened.length - 1] === 'https://gql.twitch.tv/gql', 'garde : requête normale OK après restauration');
+
+    // open remplacé par une valeur non-fonction : aucun crash
+    Object.defineProperty(MockXHR.prototype, 'open', {
+        value: 'not-a-function',
+        writable: true,
+        configurable: true
+    });
+    let noThrow = true;
+    let restoredNonFn = false;
+    try {
+        restoredNonFn = ensureVodAdsXhrHook();
+    } catch (e) {
+        noThrow = false;
+    }
+    assert(noThrow && restoredNonFn === true, 'garde : open non-fonction → réinstallation sans erreur');
+    xhr = new MockXHR();
+    xhr.open('GET', 'https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent');
+    assert(
+        opened[opened.length - 1] === 'https://blocked-vod-ad.invalid/',
+        'garde : Tungsten bloqué après open non-fonction'
+    );
+}
+
+// ─── 9. Hook DOM : scripts et iframes pubs VOD ───
+function testVodAdsDom() {
+    console.log('\n▶ hookVodAdsDOM (scripts / iframes pubs VOD)');
+    const funcs = ['isVodAdHost', 'isTwitchAdProxyUrl', 'shouldBlockVodAdRequest', 'hookVodAdsDOM']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    function makeSandbox(pathname, hostname, search) {
+        const sandboxCode = `
+            let tnsAdsEnabled = true;
+            let vodAdBlockCount = 0;
+            const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
+            const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+            const saveStats = () => {};
+            const refreshStatsPanel = () => {};
+            const console = { log: () => {} };
+            const window = { location: { pathname: ${JSON.stringify(pathname)}, hostname: ${JSON.stringify(hostname)}, search: ${JSON.stringify(search || '')}, href: 'https://' + ${JSON.stringify(hostname)} + ${JSON.stringify(pathname)} + ${JSON.stringify(search || '')} } };
+            function FakeElement() {}
+            FakeElement.prototype.setAttribute = function (name, value) { this['attr_' + name] = value; return value; };
+            function FakeScript() {}
+            FakeScript.prototype = Object.create(FakeElement.prototype);
+            Object.defineProperty(FakeScript.prototype, 'src', {
+                configurable: true,
+                enumerable: true,
+                get() { return this._src; },
+                set(v) { this._src = v; }
+            });
+            function FakeIFrame() {}
+            FakeIFrame.prototype = Object.create(FakeElement.prototype);
+            Object.defineProperty(FakeIFrame.prototype, 'src', {
+                configurable: true,
+                enumerable: true,
+                get() { return this._src; },
+                set(v) { this._src = v; }
+            });
+            window.Element = FakeElement;
+            window.HTMLScriptElement = FakeScript;
+            window.HTMLIFrameElement = FakeIFrame;
+            ${funcs}
+            hookVodAdsDOM();
+            return { window, FakeScript, FakeIFrame, FakeElement, stats, hookVodAdsDOM };
+        `;
+        return new Function(sandboxCode)();
+    }
+
+    const vod = makeSandbox('/videos/1234567890', 'www.twitch.tv', '');
+    const script = new vod.FakeScript();
+    script.tagName = 'SCRIPT';
+    script.src = 'https://www.twitch.tv/r/ts/?s=abc';
+    assert(script.src === 'https://blocked-vod-ad.invalid/', 'DOM : script /r/ts redirigé');
+    const iframe = new vod.FakeIFrame();
+    iframe.tagName = 'IFRAME';
+    iframe.src = 'https://aax-eu.amazon-adsystem.com/s/iu3?cs=1';
+    assert(iframe.src === 'https://blocked-vod-ad.invalid/', 'DOM : iframe aax-eu.amazon-adsystem.com redirigé');
+    const normalScript = new vod.FakeScript();
+    normalScript.src = 'https://assets.twitch.tv/app.js';
+    assert(normalScript.src === 'https://assets.twitch.tv/app.js', 'DOM : script normal inchangé');
+    const normalIframe = new vod.FakeIFrame();
+    normalIframe.tagName = 'IFRAME';
+    normalIframe.setAttribute('src', 'https://www.twitch.tv/embed/foo');
+    assert(normalIframe.attr_src === 'https://www.twitch.tv/embed/foo', 'DOM : iframe normal inchangé (setAttribute)');
+    const adIframe = new vod.FakeIFrame();
+    adIframe.tagName = 'IFRAME';
+    adIframe.setAttribute('src', '/r/ts/ad-frame');
+    assert(adIframe.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM : iframe relatif /r/ts bloqué (setAttribute)');
+    const adScript = new vod.FakeScript();
+    adScript.tagName = 'SCRIPT';
+    adScript.setAttribute('src', 'https://www.btd-zaz.tq-tungsten.com/x.js');
+    assert(adScript.attr_src === 'https://blocked-vod-ad.invalid/', 'DOM : script Tungsten bloqué (setAttribute)');
+    const div = Object.create(vod.FakeElement.prototype);
+    div.tagName = 'DIV';
+    div.setAttribute('src', 'https://aax-eu.amazon-adsystem.com/s/iu3');
+    assert(div.attr_src === 'https://aax-eu.amazon-adsystem.com/s/iu3', 'DOM : élément non script/iframe inchangé');
+    assert(vod.stats.vodAdsBlocked === 4, 'DOM : compteur vodAdsBlocked incrémenté (4)');
+    assert(vod.window.__twVodAdsDOMHooked === true, 'DOM : drapeau idempotent posé');
+    const setAttrBefore = vod.window.Element.prototype.setAttribute;
+    vod.hookVodAdsDOM();
+    assert(vod.window.Element.prototype.setAttribute === setAttrBefore, 'DOM : second appel sans double wrap');
+
+    const live = makeSandbox('/somechannel', 'www.twitch.tv', '');
+    const liveScript = new live.FakeScript();
+    liveScript.src = 'https://www.twitch.tv/r/ts/?s=abc';
+    assert(liveScript.src === 'https://www.twitch.tv/r/ts/?s=abc', 'DOM page live : script /r/ts non bloqué');
+    const liveIframe = new live.FakeIFrame();
+    liveIframe.src = 'https://aax-eu.amazon-adsystem.com/s/iu3';
+    assert(liveIframe.src === 'https://aax-eu.amazon-adsystem.com/s/iu3', 'DOM page live : iframe Amazon non bloqué');
+}
+
+// ─── 10. Compteur pubs live : seulement les pubs réellement bloquées ───
+function testAdBlockedCounter() {
+    console.log('\n▶ handleAdBlockBannerMessage (compteur pubs réellement bloquées)');
+    const src = extractFunction(SCRIPT_SRC, 'handleAdBlockBannerMessage');
+    const sandboxCode = `
+        const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+        let saveCalls = 0;
+        let refreshCalls = 0;
+        const saveStats = () => { saveCalls++; };
+        const refreshStatsPanel = () => { refreshCalls++; };
+        const logs = [];
+        const console = { log: (...a) => logs.push(a.join(' ')) };
+        ${src}
+        return { handleAdBlockBannerMessage, stats, logs, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls, makeState: () => ({ counted: false }) };
+    `;
+    const s = new Function(sandboxCode)();
+    const state = s.makeState();
+    assert(
+        s.handleAdBlockBannerMessage({ hasAds: true, isStrippingAdSegments: false }, state) === false,
+        'compteur : détection de pub sans adBlocked non comptée'
+    );
+    assert(
+        s.handleAdBlockBannerMessage({ hasAds: true, adBlocked: false }, state) === false,
+        'compteur : pub non bloquée (adBlocked false) non comptée'
+    );
+    assert(
+        s.handleAdBlockBannerMessage({ hasAds: true, isStrippingAdSegments: true }, state) === false,
+        'compteur : stripping sans preuve de blocage non compté'
+    );
+    assert(s.stats.adsBlocked === 0 && s.logs.length === 0, 'compteur : aucun incrément ni log sans blocage réel');
+    assert(s.handleAdBlockBannerMessage({ hasAds: true, adBlocked: true }, state) === true, 'compteur : pub réellement bloquée comptée');
+    assert(
+        s.stats.adsBlocked === 1 && s.getSaveCalls() === 1 && s.getRefreshCalls() === 1,
+        'compteur : stats/save/refresh après blocage'
+    );
+    assert(
+        s.logs.length === 1 && s.logs[0].includes('📺 Pub bloquée') && s.logs[0].includes('total : 1'),
+        'compteur : log « 📺 Pub bloquée — total : 1 »'
+    );
+    assert(
+        s.handleAdBlockBannerMessage({ hasAds: true, adBlocked: true }, state) === false,
+        'compteur : pas de double comptage pendant la même pub'
+    );
+    assert(s.stats.adsBlocked === 1 && s.logs.length === 1, 'compteur : stats et logs inchangés au 2e message');
+    s.handleAdBlockBannerMessage({ hasAds: false }, state);
+    assert(
+        s.handleAdBlockBannerMessage({ hasAds: true, adBlocked: true }, state) === true,
+        'compteur : nouvelle pub bloquée après reset comptée'
+    );
+    assert(
+        s.stats.adsBlocked === 2 && s.logs.length === 2 && s.logs[1].includes('total : 2'),
+        'compteur : total 2 après 2 pubs bloquées'
+    );
+}
+
+async function testProcessM3U8AdBlockedFlag() {
+    console.log('\n▶ processM3U8 (signal adBlocked)');
+    const funcs = ['parseAttributes', 'stripAdSegments', 'getStreamUrlForResolution', 'processM3U8']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    function makeSandbox(strippingEnabled) {
+        const sandboxCode = `
+            let StreamInfosByUrl = {};
+            let HasTriggeredPlayerReload = false;
+            let SimulatedAdsDepth = 0;
+            const AdSignifier = 'stitched';
+            let IsAdStrippingEnabled = ${strippingEnabled};
+            let AllSegmentsAreAdSegments = false;
+            let SkipPlayerReloadOnHevc = false;
+            let AlwaysReloadPlayerOnAd = false;
+            let V2API = false;
+            let PlayerReloadMinimalRequestsTime = 1500;
+            let PlayerReloadMinimalRequestsPlayerIndex = 0;
+            const BackupPlayerTypes = ['embed'];
+            const FallbackPlayerType = 'embed';
+            const AdSegmentCache = new Map();
+            const posted = [];
+            const postMessage = (msg) => { posted.push(msg); };
+            const console = { log: () => {} };
+            const fetch = () => Promise.resolve({ blob: () => Promise.resolve() });
+            const realFetch = async () => ({ status: 404, text: async () => '' });
+            let getAccessToken = async () => ({ status: 404 });
+            const setGetAccessToken = (fn) => { getAccessToken = fn; };
+            ${funcs}
+            return { processM3U8, posted, AdSegmentCache, realFetch, setGetAccessToken, StreamInfosByUrl };
+        `;
+        return new Function(sandboxCode)();
+    }
+
+    // 1. Marqueur stitched mais aucun segment pub bloqué → la pub peut passer
+    const leak = makeSandbox(false);
+    const leakM3u8 = '#EXTM3U\n#EXTINF:2,live\nseg-live.ts\n#EXT-X-TWITCH-AD-URL="stitched"\n';
+    await leak.processM3U8('https://usher.ttvnw.net/api/channel/hls/test.m3u8', leakM3u8, leak.realFetch);
+    const firstLeak = leak.posted[0];
+    const finalLeak = leak.posted[leak.posted.length - 1];
+    assert(
+        firstLeak && firstLeak.key === 'UpdateAdBlockBanner' && firstLeak.hasAds === true && firstLeak.adBlocked === false,
+        'processM3U8 : détection initiale → adBlocked false'
+    );
+    assert(finalLeak && finalLeak.hasAds === true && finalLeak.adBlocked === false, 'processM3U8 : pub non bloquée → adBlocked false');
+    assert(leak.AdSegmentCache.size === 0, 'processM3U8 : pub non bloquée → aucun segment pub en cache');
+
+    // 2. Stripping actif : segment pub mis en cache → adBlocked true
+    const stripped = makeSandbox(true);
+    const strippedM3u8 = '#EXTM3U\n#EXTINF:2,\nhttps://ads.example/ad1.ts\n#EXT-X-TWITCH-AD-URL="stitched"\n';
+    await stripped.processM3U8('https://usher.ttvnw.net/api/channel/hls/test.m3u8', strippedM3u8, stripped.realFetch);
+    const finalStripped = stripped.posted[stripped.posted.length - 1];
+    assert(finalStripped && finalStripped.hasAds === true && finalStripped.adBlocked === true, 'processM3U8 : segments strippés → adBlocked true');
+    assert(finalStripped.numStrippedAdSegments === 1, 'processM3U8 : 1 segment pub bloqué');
+    assert(stripped.AdSegmentCache.has('https://ads.example/ad1.ts'), 'processM3U8 : segment pub ajouté au cache');
+
+    // 3. Playlist de secours propre (sans stitched) → adBlocked true sans stripping
+    const backup = makeSandbox(false);
+    const backupUrl = 'https://usher.ttvnw.net/api/channel/hls/chan.m3u8';
+    backup.StreamInfosByUrl[backupUrl] = {
+        ChannelName: 'chan',
+        IsShowingAd: false,
+        LastPlayerReload: 0,
+        EncodingsM3U8: null,
+        ModifiedM3U8: null,
+        IsUsingModifiedM3U8: false,
+        UsherParams: '',
+        RequestedAds: new Set(),
+        Urls: {
+            [backupUrl]: { Resolution: '1280x720', FrameRate: 60, Codecs: 'avc1.4D401F', Url: 'stream.m3u8' }
+        },
+        ResolutionList: [],
+        BackupEncodingsM3U8Cache: {},
+        ActiveBackupPlayerType: null,
+        IsMidroll: false,
+        IsStrippingAdSegments: false,
+        HasBlockedAdSegments: false,
+        NumStrippedAdSegments: 0
+    };
+    backup.setGetAccessToken(async () => ({
+        status: 200,
+        json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: 'tok' } } })
+    }));
+    backup.realFetch = async (u) => ({
+        status: 200,
+        text: async () =>
+            u.includes('usher.ttvnw.net')
+                ? '#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,CODECS="avc1.4D401F"\nstream.m3u8\n'
+                : '#EXTM3U\n#EXTINF:2,live\nclean.ts\n'
+    });
+    await backup.processM3U8(backupUrl, '#EXTM3U\n#EXTINF:2,stitched\nhttps://ads.example/ad.ts\n', backup.realFetch);
+    const finalBackup = backup.posted[backup.posted.length - 1];
+    assert(
+        finalBackup && finalBackup.hasAds === true && finalBackup.adBlocked === true,
+        'processM3U8 : playlist de secours propre → adBlocked true'
+    );
+    assert(finalBackup.isStrippingAdSegments === false, 'processM3U8 : backup propre sans stripping');
+
+    // 4. Playlist de secours contenant encore AdSignifier et stripping désactivé → pub peut passer
+    const backupAd = makeSandbox(false);
+    backupAd.StreamInfosByUrl[backupUrl] = {
+        ChannelName: 'chan',
+        IsShowingAd: false,
+        LastPlayerReload: 0,
+        EncodingsM3U8: null,
+        ModifiedM3U8: null,
+        IsUsingModifiedM3U8: false,
+        UsherParams: '',
+        RequestedAds: new Set(),
+        Urls: {
+            [backupUrl]: { Resolution: '1280x720', FrameRate: 60, Codecs: 'avc1.4D401F', Url: 'stream.m3u8' }
+        },
+        ResolutionList: [],
+        BackupEncodingsM3U8Cache: {},
+        ActiveBackupPlayerType: null,
+        IsMidroll: false,
+        IsStrippingAdSegments: false,
+        HasBlockedAdSegments: false,
+        NumStrippedAdSegments: 0
+    };
+    backupAd.setGetAccessToken(async () => ({
+        status: 200,
+        json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: 'tok' } } })
+    }));
+    backupAd.realFetch = async (u) => ({
+        status: 200,
+        text: async () =>
+            u.includes('usher.ttvnw.net')
+                ? '#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,CODECS="avc1.4D401F"\nstream.m3u8\n'
+                : '#EXTM3U\n#EXTINF:2,live\nad.ts\n#EXT-X-TWITCH-AD-URL="stitched"\n'
+    });
+    await backupAd.processM3U8(backupUrl, '#EXTM3U\n#EXTINF:2,stitched\nhttps://ads.example/ad.ts\n', backupAd.realFetch);
+    const finalBackupAd = backupAd.posted[backupAd.posted.length - 1];
+    assert(
+        finalBackupAd && finalBackupAd.hasAds === true && finalBackupAd.adBlocked === false,
+        'processM3U8 : backup contenant encore stitched + stripping OFF → adBlocked false'
+    );
+}
+
+// ─── 11. Branchement réel worker → page du compteur UpdateAdBlockBanner ───
+function testWorkerAdBlockWiring() {
+    console.log('\n▶ hookWindowWorker (branchement compteur UpdateAdBlockBanner)');
+    const helperSrc = extractFunction(SCRIPT_SRC, 'handleAdBlockBannerMessage');
+    const hookSrc = extractFunction(SCRIPT_SRC, 'hookWindowWorker');
+    const workerHelperSrc = ['getCleanWorker', 'getWorkersForReinsert', 'reinsertWorkers', 'isValidWorker']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const sandboxCode = `
+        const workerStringConflicts = ['twitch', 'isVariantA'];
+        const workerStringReinsert = ['isVariantA', 'besuper/'];
+        const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
+        let saveCalls = 0;
+        let refreshCalls = 0;
+        const saveStats = () => { saveCalls++; };
+        const refreshStatsPanel = () => { refreshCalls++; };
+        const logs = [];
+        const console = { log: (...a) => logs.push(a.join(' ')) };
+        const window = { Worker: FakeBaseWorker };
+        function FakeBaseWorker(url, options) {
+            this.url = url;
+            this.options = options;
+            this._listeners = {};
+        }
+        FakeBaseWorker.prototype.addEventListener = function (type, fn) {
+            (this._listeners[type] = this._listeners[type] || []).push(fn);
+        };
+        const Blob = function (parts) { this.parts = parts; };
+        const URL = function () { this.origin = 'https://www.twitch.tv'; };
+        URL.createObjectURL = () => 'blob:fake';
+        const twitchWorkers = [];
+        const seenVodIds = new Set();
+        const updateAdblockBanner = () => {};
+        const doTwitchPlayerTask = () => {};
+        let GQLDeviceID = null;
+        let AuthorizationHeader = undefined;
+        let ClientIntegrityHeader = null;
+        let ClientVersion = null;
+        let ClientSession = null;
+        let tnsAdsEnabled = true;
+        let tnsVodsEnabled = true;
+        function stripAdSegments() {}
+        function getStreamUrlForResolution() {}
+        function processM3U8() {}
+        function hookWorkerFetch() {}
+        function declareOptions() {}
+        function getAccessToken() {}
+        function gqlRequest() {}
+        function gqlRequestWithRetry() {}
+        function parseAttributes() {}
+        function getWasmWorkerJs() {}
+        function getServerTimeFromM3u8() {}
+        function replaceServerTimeInM3u8() {}
+        function buildVodPlaylist() {}
+        function isValidQuality() {}
+        function createServingID() {}
+        ${workerHelperSrc}
+        ${helperSrc}
+        ${hookSrc}
+        hookWindowWorker();
+        const w = new window.Worker('https://www.twitch.tv/worker.js');
+        return { w, stats, logs, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls };
+    `;
+    const env = new Function(sandboxCode)();
+    const send = (data) => {
+        const listeners = env.w._listeners.message || [];
+        listeners.forEach((fn) => fn({ data }));
+    };
+
+    send({ key: 'UpdateAdBlockBanner', hasAds: true, isStrippingAdSegments: false });
+    send({ key: 'UpdateAdBlockBanner', hasAds: true, isStrippingAdSegments: true, adBlocked: false });
+    assert(
+        env.stats.adsBlocked === 0 && env.logs.length === 0,
+        'wiring : détection / pub non bloquée → aucun compteur ni log'
+    );
+    send({ key: 'UpdateAdBlockBanner', hasAds: true, isStrippingAdSegments: true, adBlocked: true });
+    assert(
+        env.stats.adsBlocked === 1 && env.getSaveCalls() === 1 && env.getRefreshCalls() === 1,
+        'wiring : pub bloquée → adsBlocked +1, save/refresh'
+    );
+    assert(
+        env.logs.length === 1 && env.logs[0].includes('📺 Pub bloquée') && env.logs[0].includes('total : 1'),
+        'wiring : log unique « 📺 Pub bloquée — total : 1 »'
+    );
+    send({ key: 'UpdateAdBlockBanner', hasAds: true, isStrippingAdSegments: true, adBlocked: true });
+    assert(
+        env.stats.adsBlocked === 1 && env.logs.length === 1,
+        'wiring : second message de la même pub non recompté'
+    );
+    send({ key: 'UpdateAdBlockBanner', hasAds: false });
+    send({ key: 'UpdateAdBlockBanner', hasAds: true, adBlocked: true });
+    assert(
+        env.stats.adsBlocked === 2 && env.logs.length === 2 && env.logs[1].includes('total : 2'),
+        'wiring : pub suivante comptée après hasAds:false'
+    );
 }
 
 // ─── Lancement ───
 (async function main() {
+    testStatsPanel();
+    testStatsPersistenceAndLog();
+    testVodAdsXhrGuard();
+    testVodAdsDom();
+    testAdBlockedCounter();
+    testWorkerAdBlockWiring();
     await testHookFetch();
     await testVodAdHooks();
+    await testProcessM3U8AdBlockedFlag();
     console.log('\n═════════════════════════════════════════════════════');
     console.log('Résultat : ' + passed + ' assertions OK, ' + failed + ' échec(s)');
     console.log('══════════════════════════════════════════════════════');

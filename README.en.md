@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.6-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.1.9-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 [🇫🇷 Français](README.md) · **🇬🇧 English**
 
@@ -12,11 +12,11 @@ Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolu
 
 ## ✨ Features
 
-- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, fixes buffering. On VODs (client-side ads, outside the m3u8), ad requests to `edge.ads.twitch.tv` and `amazon-adsystem.com` are blocked
+- **Ad blocking** — hooks the Twitch Worker (vaft method): fetches a clean stream, removes ad segments when necessary, fixes buffering. On VODs (client-side ads, outside the m3u8), the script blocks `edge.ads.twitch.tv`, `amazon-adsystem.com` and the Amazon/Tungsten circuit (iframe `aax-eu.amazon-adsystem.com`, `twitch.tv/r/ts` scripts, `tungsten` requests) through `fetch`, XHR (hook reinstalled if Twitch replaces it) and `<script>` / `<iframe>` elements
 - **Sub-only VODs** — usher bypass: when `usher.ttvnw.net/vod/` returns a **403** (VOD reserved for subscribers), the script builds a direct CDN playlist from the GQL metadata (`seekPreviewsURL`) → the video starts playing
 - **Un-muting VODs** — rewriting `-unmuted` → `-muted` in the cloudfront playlists (gets the segments with the original audio)
 - **Buttons in the Twitch header** — `📊 Stats` (drop-down panel with the counters) and `⏻ ON/OFF` (enable/disable the script)
-- **Stats in the console** — persistent counters (localStorage): ads blocked / VODs unlocked
+- **Stats in the console** — persistent counters (localStorage): live ads blocked / VOD ads blocked / VODs unlocked
 
 ## 📦 Installation — step-by-step guide
 
@@ -55,7 +55,7 @@ Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolu
   - `🎬 Sub-only VODs` — **ON**: unlocks subscriber-only VODs (+ un-mutes muted VODs). **OFF**: the Twitch paywall stays visible
   - The toggles apply **immediately** (the player reloads, or the page if needed) — no manual reload
   - ⚠️ **Clips and public VODs** always play, whatever the VODs toggle (nothing to unlock — normal)
-- **Console (F12)**: stats summary on load, then a log entry for each ad blocked (`📺 Ad blocked`) and each VOD unlocked (`🎬 Sub-only VOD unlocked`)
+- **Console (F12)**: stats summary on load, then a log entry for each ad actually blocked (`📺 Pub bloquée`) and each VOD unlocked (`🎬 VOD sub-only débloquée`)
 
 ## ⚠️ Warning
 

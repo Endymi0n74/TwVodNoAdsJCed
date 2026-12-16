@@ -155,6 +155,7 @@ function hookWorkerFetch() {
                                     ActiveBackupPlayerType: null,
                                     IsMidroll: false,
                                     IsStrippingAdSegments: false,
+                                    HasBlockedAdSegments: false,
                                     NumStrippedAdSegments: 0
                                 };
                                 const lines = encodingsM3u8.replaceAll('\r', '').split('\n');

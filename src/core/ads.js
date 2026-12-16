@@ -21,6 +21,7 @@
  */
 function stripAdSegments(textStr, stripAllSegments, streamInfo) {
     let hasStrippedAdSegments = false;
+    let hasBlockedAdSegments = false;
     const lines = textStr.replaceAll('\r', '').split('\n');
     const newAdUrl = 'https://twitch.tv';
     for (let i = 0; i < lines.length; i++) {
@@ -39,6 +40,7 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
             }
             AdSegmentCache.set(segmentUrl, Date.now());
             hasStrippedAdSegments = true;
+            hasBlockedAdSegments = true;
         }
         if (line.includes(AdSignifier)) {
             hasStrippedAdSegments = true;
@@ -54,6 +56,7 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
         streamInfo.NumStrippedAdSegments = 0;
     }
     streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
+    streamInfo.HasBlockedAdSegments = hasBlockedAdSegments;
     AdSegmentCache.forEach((value, key, map) => {
         if (value < Date.now() - 120000) {
             map.delete(key);
@@ -117,6 +120,7 @@ function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
  */
 async function processM3U8(url, textStr, realFetch) {
     let streamInfo = StreamInfosByUrl[url];
+    let adBlocked = false;
     if (!streamInfo) {
         // Midroll / playlist inconnue (URL pas encore enregistrée via /channel/hls/) :
         // on crée un contexte minimal pour permettre le stripping des segments pubs
@@ -137,6 +141,7 @@ async function processM3U8(url, textStr, realFetch) {
             ActiveBackupPlayerType: null,
             IsMidroll: false,
             IsStrippingAdSegments: false,
+            HasBlockedAdSegments: false,
             NumStrippedAdSegments: 0,
             IsTemporary: true
         };
@@ -156,7 +161,8 @@ async function processM3U8(url, textStr, realFetch) {
                 key: 'UpdateAdBlockBanner',
                 isMidroll: streamInfo.IsMidroll,
                 hasAds: streamInfo.IsShowingAd,
-                isStrippingAdSegments: false
+                isStrippingAdSegments: false,
+                adBlocked: false
             });
         }
         if (!streamInfo.IsMidroll) {
@@ -276,6 +282,7 @@ async function processM3U8(url, textStr, realFetch) {
             }
             if (backupM3u8) {
                 textStr = backupM3u8;
+                adBlocked = !backupM3u8.includes(AdSignifier);
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     console.log(`Blocking${streamInfo.IsMidroll ? ' midroll ' : ' '}ads (${backupPlayerType})`);
@@ -287,6 +294,9 @@ async function processM3U8(url, textStr, realFetch) {
         const stripHevc = isHevc && streamInfo.ModifiedM3U8;
         if (IsAdStrippingEnabled || stripHevc) {
             textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+            if (streamInfo.HasBlockedAdSegments) {
+                adBlocked = true;
+            }
         }
     } else if (streamInfo.IsShowingAd) {
         console.log('Finished blocking ads');
@@ -311,7 +321,8 @@ async function processM3U8(url, textStr, realFetch) {
         isMidroll: streamInfo.IsMidroll,
         hasAds: streamInfo.IsShowingAd,
         isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
-        numStrippedAdSegments: streamInfo.NumStrippedAdSegments
+        numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
+        adBlocked: adBlocked
     });
     // Fin de pub sur un streamInfo temporaire : libère l'entrée (l'URL midroll ne resservira pas)
     if (streamInfo.IsTemporary && !streamInfo.IsShowingAd) {

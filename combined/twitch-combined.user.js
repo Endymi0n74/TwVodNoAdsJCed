@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwVodNoAdsJCed
 // @namespace    https://github.com/Endymi0n74/TwVodNoAdsJCed
-// @version      1.1.6
+// @version      1.1.9
 // @description  Block Twitch ads + watch sub-only VODs (with unmute)
 // @updateURL    https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
 // @downloadURL  https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
@@ -41,10 +41,10 @@ let isActivelyStrippingAds = false;
 let localStorageHookFailed = false;
 
 /**
- * Statistiques persistantes (pubs bloquées / VODs débloquées).
- * @type {{adsBlocked: number, vodsUnlocked: number}}
+ * Statistiques persistantes (pubs bloquées / pubs VOD bloquées / VODs débloquées).
+ * @type {{adsBlocked: number, vodAdsBlocked: number, vodsUnlocked: number}}
  */
-const stats = { adsBlocked: 0, vodsUnlocked: 0 };
+const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
 
 /**
  * Ensemble des IDs de VOD déjà débloquées (session en cours).
@@ -785,6 +785,7 @@ function hookWorkerFetch() {
                                     ActiveBackupPlayerType: null,
                                     IsMidroll: false,
                                     IsStrippingAdSegments: false,
+                                    HasBlockedAdSegments: false,
                                     NumStrippedAdSegments: 0
                                 };
                                 const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
@@ -919,7 +920,8 @@ function hookWorkerFetch() {
          ClientSession, tnsAdsEnabled, tnsVodsEnabled, AdSegmentCache, AdSignifier,
          IsAdStrippingEnabled, SkipPlayerReloadOnHevc, AlwaysReloadPlayerOnAd,
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
-         ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes */
+         ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
+         stats, saveStats, refreshStatsPanel */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -1071,6 +1073,31 @@ async function getWasmWorkerJsAsync(twitchBlobUrl) {
 }
 
 /**
+ * Compte une pub live bloquée à partir d'un message `UpdateAdBlockBanner` du worker.
+ *
+ * Ne compte et ne loggue que si le worker confirme un blocage réel (`adBlocked`),
+ * une seule fois par épisode publicitaire. Un message `hasAds: false` termine
+ * l'épisode. Une pub simplement détectée (ou qui fuit) n'est jamais comptée.
+ *
+ * @param {Object} data - Message du worker ({ hasAds, adBlocked, ... })
+ * @param {{counted: boolean}} state - État de l'épisode pour ce worker
+ * @returns {boolean} true si la pub vient d'être comptée
+ */
+function handleAdBlockBannerMessage(data, state) {
+    if (!data || !data.hasAds) {
+        if (state) state.counted = false;
+        return false;
+    }
+    if (!data.adBlocked || !state || state.counted) return false;
+    state.counted = true;
+    stats.adsBlocked++;
+    saveStats();
+    refreshStatsPanel();
+    console.log('%c📺 Pub bloquée', 'color:#9146FF', '— total : ' + stats.adsBlocked);
+    return true;
+}
+
+/**
  * Intercepte le constructeur window.Worker de Twitch pour injecter le hook fetch
  * dans le blob du worker. Dérivé de vaft (pixeltris/TwitchAdSolutions).
  *
@@ -1173,13 +1200,10 @@ function hookWindowWorker() {
             `;
             super(URL.createObjectURL(new Blob([newBlobStr])), options);
             twitchWorkers.push(this);
+            const adBannerState = { counted: false };
             this.addEventListener('message', (e) => {
                 if (e.data.key == 'UpdateAdBlockBanner') {
-                    if (e.data.hasAds && !e.data.isStrippingAdSegments) {
-                        stats.adsBlocked++;
-                        saveStats();
-                        console.log('%c📺 Pub bloquée', 'color:#9146FF', '— total : ' + stats.adsBlocked);
-                    }
+                    handleAdBlockBannerMessage(e.data, adBannerState);
                     updateAdblockBanner(e.data);
                 } else if (e.data.key == 'VodBypassed') {
                     if (e.data.vodId) {
@@ -1190,6 +1214,7 @@ function hookWindowWorker() {
                     }
                     stats.vodsUnlocked++;
                     saveStats();
+                    refreshStatsPanel();
                     console.log('%c🎬 VOD sub-only débloquée', 'color:#9146FF', '— total : ' + stats.vodsUnlocked);
                 } else if (e.data.key == 'FeatureFlagsAck') {
                     console.log(
@@ -1261,6 +1286,7 @@ function hookWindowWorker() {
  */
 function stripAdSegments(textStr, stripAllSegments, streamInfo) {
     let hasStrippedAdSegments = false;
+    let hasBlockedAdSegments = false;
     const lines = textStr.replaceAll('\r', '').split('\n');
     const newAdUrl = 'https://twitch.tv';
     for (let i = 0; i < lines.length; i++) {
@@ -1279,6 +1305,7 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
             }
             AdSegmentCache.set(segmentUrl, Date.now());
             hasStrippedAdSegments = true;
+            hasBlockedAdSegments = true;
         }
         if (line.includes(AdSignifier)) {
             hasStrippedAdSegments = true;
@@ -1294,6 +1321,7 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
         streamInfo.NumStrippedAdSegments = 0;
     }
     streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
+    streamInfo.HasBlockedAdSegments = hasBlockedAdSegments;
     AdSegmentCache.forEach((value, key, map) => {
         if (value < Date.now() - 120000) {
             map.delete(key);
@@ -1357,6 +1385,7 @@ function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
  */
 async function processM3U8(url, textStr, realFetch) {
     let streamInfo = StreamInfosByUrl[url];
+    let adBlocked = false;
     if (!streamInfo) {
         // Midroll / playlist inconnue (URL pas encore enregistrée via /channel/hls/) :
         // on crée un contexte minimal pour permettre le stripping des segments pubs
@@ -1377,6 +1406,7 @@ async function processM3U8(url, textStr, realFetch) {
             ActiveBackupPlayerType: null,
             IsMidroll: false,
             IsStrippingAdSegments: false,
+            HasBlockedAdSegments: false,
             NumStrippedAdSegments: 0,
             IsTemporary: true
         };
@@ -1396,7 +1426,8 @@ async function processM3U8(url, textStr, realFetch) {
                 key: 'UpdateAdBlockBanner',
                 isMidroll: streamInfo.IsMidroll,
                 hasAds: streamInfo.IsShowingAd,
-                isStrippingAdSegments: false
+                isStrippingAdSegments: false,
+                adBlocked: false
             });
         }
         if (!streamInfo.IsMidroll) {
@@ -1516,6 +1547,7 @@ async function processM3U8(url, textStr, realFetch) {
             }
             if (backupM3u8) {
                 textStr = backupM3u8;
+                adBlocked = !backupM3u8.includes(AdSignifier);
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     console.log(`Blocking${streamInfo.IsMidroll ? ' midroll ' : ' '}ads (${backupPlayerType})`);
@@ -1527,6 +1559,9 @@ async function processM3U8(url, textStr, realFetch) {
         const stripHevc = isHevc && streamInfo.ModifiedM3U8;
         if (IsAdStrippingEnabled || stripHevc) {
             textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+            if (streamInfo.HasBlockedAdSegments) {
+                adBlocked = true;
+            }
         }
     } else if (streamInfo.IsShowingAd) {
         console.log('Finished blocking ads');
@@ -1551,7 +1586,8 @@ async function processM3U8(url, textStr, realFetch) {
         isMidroll: streamInfo.IsMidroll,
         hasAds: streamInfo.IsShowingAd,
         isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
-        numStrippedAdSegments: streamInfo.NumStrippedAdSegments
+        numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
+        adBlocked: adBlocked
     });
     // Fin de pub sur un streamInfo temporaire : libère l'entrée (l'URL midroll ne resservira pas)
     if (streamInfo.IsTemporary && !streamInfo.IsShowingAd) {
@@ -1866,7 +1902,7 @@ function monitorPlayerBuffering() {
 /* globals window, URL, Request, XMLHttpRequest, console, GQLDeviceID, ClientID,
          AuthorizationHeader, ClientIntegrityHeader, ClientVersion, ClientSession,
          tnsAdsEnabled, ForceAccessTokenPlayerType, postTwitchWorkerMessage, realFetch,
-         twitchWorkers */
+         twitchWorkers, stats, saveStats, refreshStatsPanel */
 
 /**
  * Stocke la référence au fetch d'origine avant écrasement par le hook.
@@ -1881,16 +1917,49 @@ window.realFetch = window.fetch;
 let vodAdBlockCount = 0;
 
 /**
+ * Hôte `.invalid` (jamais résolu) utilisé pour neutraliser les pubs VOD.
+ * @type {string}
+ */
+const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
+
+/**
+ * Indique si un hôte appartient au circuit pub VOD (edge.ads Twitch, Amazon Ads, Tungsten).
+ *
+ * @param {string} host - Nom d'hôte en minuscules
+ * @returns {boolean} true si l'hôte est un hôte publicitaire VOD
+ */
+function isVodAdHost(host) {
+    return (
+        /(^|\.)edge\.ads\.twitch\.tv$/.test(host) ||
+        /(^|\.)amazon-adsystem\.com$/.test(host) ||
+        host.includes('tungsten')
+    );
+}
+
+/**
+ * Indique si une URL est un script proxy pub Twitch (`/r/ts/...`).
+ *
+ * @param {string} host - Nom d'hôte en minuscules
+ * @param {string} pathname - Chemin de l'URL
+ * @returns {boolean} true si c'est une URL pub servie par Twitch (`/r/ts`)
+ */
+function isTwitchAdProxyUrl(host, pathname) {
+    return /(^|\.)(www\.|player\.)?twitch\.tv$/.test(host) && /^\/r\/ts(\/|$)/.test(pathname);
+}
+
+/**
  * Indique si une requête doit être bloquée sur une page VOD (replay) Twitch.
  *
  * Les pubs des VODs ne sont pas dans le m3u8 (le hook worker ne les voit pas) :
- * le player les demande à part à `edge.ads.twitch.tv` et `amazon-adsystem.com`.
- * Ces requêtes sont bloquées uniquement sur les pages VOD (`/videos/<id>`,
- * `/<chaîne>/v/<id>` et le player embarqué `player.twitch.tv/?video=v<id>`)
- * et seulement si le blocage des pubs est activé (tnsAdsEnabled).
+ * le player les demande à part via CSAI, `edge.ads.twitch.tv`, `amazon-adsystem.com`
+ * ou le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts
+ * proxy `twitch.tv/r/ts/...`, requêtes `tungsten`). Ces requêtes sont bloquées
+ * uniquement sur les pages VOD (`/videos/<id>`, `/<chaîne>/v/<id>` et le player
+ * embarqué `player.twitch.tv/?video=v<id>`) et seulement si le blocage des pubs
+ * est activé (tnsAdsEnabled).
  *
  * @param {string|URL|Request} url - URL de la requête
- * @param {string} transport - 'fetch' ou 'xhr' (pour les logs)
+ * @param {string} transport - 'fetch', 'xhr', 'script' ou 'iframe' (pour les logs)
  * @returns {boolean} true si la requête est une pub VOD à bloquer
  */
 function shouldBlockVodAdRequest(url, transport) {
@@ -1905,42 +1974,234 @@ function shouldBlockVodAdRequest(url, transport) {
     else if (typeof URL !== 'undefined' && url instanceof URL) raw = url.href;
     else if (typeof Request !== 'undefined' && url instanceof Request) raw = url.url;
     if (!raw) return false;
-    let host = '';
+    let parsed;
     try {
-        host = new URL(raw, loc.href).hostname.toLowerCase();
+        parsed = new URL(raw, loc.href);
     } catch (err) {
         return false;
     }
-    if (!/(^|\.)edge\.ads\.twitch\.tv$/.test(host) && !/(^|\.)amazon-adsystem\.com$/.test(host)) {
+    const host = parsed.hostname.toLowerCase();
+    if (!isVodAdHost(host) && !isTwitchAdProxyUrl(host, parsed.pathname)) {
         return false;
     }
     const n = ++vodAdBlockCount;
+    stats.vodAdsBlocked++;
+    saveStats();
+    refreshStatsPanel();
     if (n === 1 || n % 10 === 0) {
-        console.log('[TwVodNoAdsJCed] Pub VOD bloquée (' + transport + ') #' + n + ' — ' + host);
+        console.log(
+            '[TwVodNoAdsJCed] Pub VOD bloquée (' +
+                transport +
+                ') #' +
+                n +
+                ' — ' +
+                host +
+                ' — total VOD : ' +
+                stats.vodAdsBlocked
+        );
     }
+    return true;
+}
+
+/**
+ * Hook DOM : neutralise les scripts et iframes du circuit pub VOD
+ * (Amazon Ads, Tungsten, scripts proxy Twitch `/r/ts/`).
+ *
+ * Twitch injecte ces éléments dynamiquement : on remplace leur URL par un hôte
+ * `.invalid` (même méthode que le hook XHR) via les setters `src` et `setAttribute`.
+ *
+ * @returns {void}
+ */
+function hookVodAdsDOM() {
+    if (window.__twVodAdsDOMHooked) return;
+    window.__twVodAdsDOMHooked = true;
+
+    /**
+     * Retourne l'URL à charger (origine ou `.invalid` si c'est une pub VOD).
+     *
+     * @param {string} url - URL demandée
+     * @param {string} transport - Type d'élément ('script' | 'iframe')
+     * @returns {string} URL d'origine ou URL bloquée
+     */
+    function filterUrl(url, transport) {
+        return shouldBlockVodAdRequest(url, transport) ? VOD_AD_BLOCKED_URL : url;
+    }
+
+    /**
+     * Remplace le setter `src` d'un prototype d'élément HTML.
+     *
+     * @param {Object} proto - Prototype (HTMLScriptElement / HTMLIFrameElement)
+     * @param {string} transport - Type d'élément
+     * @returns {void}
+     */
+    function wrapSrcProperty(proto, transport) {
+        if (!proto) return;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'src');
+        if (!desc || typeof desc.set !== 'function' || !desc.configurable) return;
+        Object.defineProperty(proto, 'src', {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function (value) {
+                desc.set.call(this, filterUrl(String(value), transport));
+            }
+        });
+    }
+
+    try {
+        if (window.HTMLScriptElement) {
+            wrapSrcProperty(window.HTMLScriptElement.prototype, 'script');
+        }
+        if (window.HTMLIFrameElement) {
+            wrapSrcProperty(window.HTMLIFrameElement.prototype, 'iframe');
+        }
+        if (window.Element && window.Element.prototype && window.Element.prototype.setAttribute) {
+            const realSetAttribute = window.Element.prototype.setAttribute;
+            window.Element.prototype.setAttribute = function (name, value) {
+                if (typeof name === 'string' && name.toLowerCase() === 'src') {
+                    const tag = this && this.tagName ? String(this.tagName).toLowerCase() : '';
+                    if (tag === 'script' || tag === 'iframe') {
+                        return realSetAttribute.call(this, name, filterUrl(String(value), tag));
+                    }
+                }
+                return realSetAttribute.apply(this, arguments);
+            };
+        }
+    } catch (err) {
+        console.log('[TwVodNoAdsJCed] Erreur hookVodAdsDOM: ' + err);
+    }
+}
+
+/**
+ * Fabrique un wrapper de XMLHttpRequest.open qui bloque les pubs VOD.
+ *
+ * @param {Function} realOpen - open réel (natif ou wrapper Twitch)
+ * @returns {Function} open wrappé (marqueur `__twVodAdsHooked`)
+ */
+function wrapVodAdsXhrOpen(realOpen) {
+    if (typeof realOpen !== 'function') return null;
+    if (realOpen.__twVodAdsHooked) return realOpen;
+    const wrappedOpen = function (method, url) {
+        if (shouldBlockVodAdRequest(url, 'xhr')) {
+            arguments[1] = VOD_AD_BLOCKED_URL;
+        }
+        return realOpen.apply(this, arguments);
+    };
+    wrappedOpen.__twVodAdsHooked = true;
+    return wrappedOpen;
+}
+
+/**
+ * Wrapper XHR actif (retourné par le garde `open`).
+ * @type {Function|null}
+ */
+let vodAdsXhrWrappedOpen = null;
+
+/**
+ * `open` natif d'origine, conservé comme secours si `open` est supprimé ou
+ * remplacé par une non-fonction.
+ * @type {Function|null}
+ */
+let vodAdsXhrNativeOpen = null;
+
+/**
+ * Timer du garde XHR (vérifie que Twitch n'a pas remplacé `open`).
+ * @type {*}
+ */
+let vodAdsXhrGuardTimer = null;
+
+/**
+ * Indique qu'une erreur du garde XHR a déjà été journalisée (évite le spam
+ * toutes les secondes par le timer).
+ * @type {boolean}
+ */
+let vodAdsXhrGuardFailed = false;
+
+/**
+ * Installe un garde sur `XMLHttpRequest.prototype.open` : toute réassignation
+ * de `open` (Twitch remplace la méthode après le démarrage) est ré-emballée
+ * automatiquement au lieu d'écraser notre hook. Si `defineProperty` échoue, le
+ * wrapper est posé par assignation simple.
+ *
+ * @returns {void}
+ */
+function installVodAdsXhrGuard() {
+    if (!vodAdsXhrWrappedOpen) return;
+    try {
+        Object.defineProperty(XMLHttpRequest.prototype, 'open', {
+            configurable: true,
+            enumerable: true,
+            get: function () {
+                return vodAdsXhrWrappedOpen;
+            },
+            set: function (fn) {
+                if (typeof fn !== 'function') return;
+                if (fn === vodAdsXhrWrappedOpen || fn.__twVodAdsHooked) {
+                    vodAdsXhrWrappedOpen = fn;
+                } else {
+                    vodAdsXhrWrappedOpen = wrapVodAdsXhrOpen(fn);
+                    console.log('[TwVodNoAdsJCed] hookVodAdsXHR réinstallé (open remplacé par Twitch)');
+                }
+            }
+        });
+        vodAdsXhrGuardFailed = false;
+    } catch (err) {
+        if (!vodAdsXhrGuardFailed) {
+            vodAdsXhrGuardFailed = true;
+            console.log('[TwVodNoAdsJCed] Erreur garde XHR: ' + err);
+        }
+        try {
+            XMLHttpRequest.prototype.open = vodAdsXhrWrappedOpen;
+        } catch (err2) {
+            // open non modifiable : le wrapper ne peut pas être installé
+        }
+    }
+}
+
+/**
+ * Vérifie que `XMLHttpRequest.prototype.open` est toujours notre wrapper et le
+ * réinstalle si Twitch l'a remplacé (ex: via Object.defineProperty, qui
+ * contourne le garde accesseur), ou si `open` a été supprimé / remplacé par
+ * une non-fonction (retour à l'`open` natif mémorisé).
+ *
+ * @returns {boolean} true si le hook a été réinstallé
+ */
+function ensureVodAdsXhrHook() {
+    const current = XMLHttpRequest.prototype.open;
+    if (typeof current === 'function' && current.__twVodAdsHooked) return false;
+    const base = typeof current === 'function' ? current : vodAdsXhrNativeOpen;
+    const wrapped = wrapVodAdsXhrOpen(base);
+    if (!wrapped) return false;
+    vodAdsXhrWrappedOpen = wrapped;
+    installVodAdsXhrGuard();
+    console.log('[TwVodNoAdsJCed] hookVodAdsXHR réinstallé après remplacement par Twitch');
     return true;
 }
 
 /**
  * Hook XMLHttpRequest sur le contexte page pour bloquer les pubs VOD.
  *
- * Twitch demande ses pubs VOD en XHR. On redirige la requête vers un hôte
- * `.invalid` (jamais résolu) : le player reçoit une erreur réseau ordinaire
- * et joue la VOD sans pub.
+ * Twitch demande ses pubs VOD en XHR et remplace `XMLHttpRequest.prototype.open`
+ * après le démarrage du script : on redirige la requête pub vers un hôte
+ * `.invalid` et on pose un garde accesseur + une vérification périodique pour
+ * que le hook survive au remplacement.
  *
  * @returns {void}
  */
 function hookVodAdsXHR() {
-    if (XMLHttpRequest.prototype.open.__twVodAdsHooked) return;
-    const realOpen = XMLHttpRequest.prototype.open;
-    const wrappedOpen = function (method, url) {
-        if (shouldBlockVodAdRequest(url, 'xhr')) {
-            arguments[1] = 'https://blocked-vod-ad.invalid/';
-        }
-        return realOpen.apply(this, arguments);
-    };
-    wrappedOpen.__twVodAdsHooked = true;
-    XMLHttpRequest.prototype.open = wrappedOpen;
+    const current = XMLHttpRequest.prototype.open;
+    if (typeof current === 'function' && current.__twVodAdsHooked) {
+        return;
+    }
+    const base = typeof current === 'function' ? current : vodAdsXhrNativeOpen;
+    if (!base) return;
+    if (!vodAdsXhrNativeOpen) vodAdsXhrNativeOpen = base;
+    vodAdsXhrWrappedOpen = wrapVodAdsXhrOpen(base);
+    if (!vodAdsXhrWrappedOpen) return;
+    installVodAdsXhrGuard();
+    if (!vodAdsXhrGuardTimer && typeof setInterval === 'function') {
+        vodAdsXhrGuardTimer = setInterval(ensureVodAdsXhrHook, 1000);
+    }
 }
 
 /**
@@ -2114,10 +2375,35 @@ function postTwitchWorkerMessage(key, value) {
  * Déclarée dans globals.js.
  */
 
+/**
+ * Convertit une valeur de statistique en nombre valide (0 par défaut).
+ *
+ * @param {*} value - Valeur brute issue de localStorage
+ * @returns {number} Nombre >= 0, ou 0 si la valeur est absente/invalide
+ */
+function readStat(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+/**
+ * Restaure les stats depuis localStorage au chargement.
+ * Les champs absents (anciennes sauvegardes sans vodAdsBlocked) ou invalides
+ * prennent la valeur 0.
+ *
+ * @returns {void}
+ */
+function loadStats() {
+    try {
+        const savedStats = JSON.parse(localStorage.getItem('twitchnosub-stats') || '{}');
+        stats.adsBlocked = readStat(savedStats.adsBlocked);
+        stats.vodAdsBlocked = readStat(savedStats.vodAdsBlocked);
+        stats.vodsUnlocked = readStat(savedStats.vodsUnlocked);
+    } catch (e) {}
+}
+
 // Restaure les stats depuis localStorage au chargement
-try {
-    Object.assign(stats, JSON.parse(localStorage.getItem('twitchnosub-stats') || '{}'));
-} catch (e) {}
+loadStats();
 
 /**
  * Persiste les stats dans localStorage.
@@ -2137,8 +2423,9 @@ function saveStats() {
  */
 function logStats() {
     console.log('%c📊 TwitchNoSub+Ads', 'color:#9146FF;font-weight:bold;font-size:13px');
-    console.log('   📺 Pubs bloquées  : ' + stats.adsBlocked);
-    console.log('   🎬 VODs débloquées : ' + stats.vodsUnlocked);
+    console.log('   📺 Pubs bloquées     : ' + stats.adsBlocked);
+    console.log('   📺 Pubs VOD bloquées : ' + stats.vodAdsBlocked);
+    console.log('   🎬 VODs débloquées   : ' + stats.vodsUnlocked);
 }
 
 /**
@@ -2257,6 +2544,24 @@ function injectStyles() {
 }
 
 /**
+ * Met à jour les compteurs affichés dans le panneau stats s'il est ouvert.
+ *
+ * @returns {void}
+ */
+function refreshStatsPanel() {
+    const panel = document.getElementById('tns-panel');
+    if (!panel) {
+        return;
+    }
+    ['adsBlocked', 'vodAdsBlocked', 'vodsUnlocked'].forEach(function (key) {
+        const el = panel.querySelector('[data-stat="' + key + '"]');
+        if (el) {
+            el.textContent = stats[key];
+        }
+    });
+}
+
+/**
  * Ouvre/ferme le panneau déroulant des stats et toggles.
  * Positionné sous le bouton 📊 Stats.
  *
@@ -2277,10 +2582,13 @@ function toggleStatsPanel() {
     panel.className = 'tns-panel';
     panel.innerHTML =
         '<div class="tns-p-title">📊 TwitchNoSub+Ads</div>' +
-        '<div class="tns-p-stats"><span>Pubs bloquées</span><b>' +
+        '<div class="tns-p-stats"><span>Pubs bloquées</span><b data-stat="adsBlocked">' +
         stats.adsBlocked +
         '</b></div>' +
-        '<div class="tns-p-stats"><span>VODs débloquées</span><b>' +
+        '<div class="tns-p-stats"><span>Pubs VOD bloquées</span><b data-stat="vodAdsBlocked">' +
+        stats.vodAdsBlocked +
+        '</b></div>' +
+        '<div class="tns-p-stats"><span>VODs débloquées</span><b data-stat="vodsUnlocked">' +
         stats.vodsUnlocked +
         '</b></div>' +
         '<div class="tns-p-sep"></div>' +
@@ -2439,7 +2747,7 @@ function injectHeaderButtons(disabledOnly) {
 
 /* globals window, document, console, localStorage, location, stats, seenVodIds,
          saveStats, logStats, tnsAdsEnabled, tnsVodsEnabled, isEnabled,
-         declareOptions, hookWindowWorker, hookFetch, hookVodAdsXHR, removeRestrictions, watchDOM,
+         declareOptions, hookWindowWorker, hookFetch, hookVodAdsXHR, hookVodAdsDOM, removeRestrictions, watchDOM,
          monitorPlayerBuffering, onContentLoaded, injectHeaderButtons, toggleEnabled,
          applyFeatureFlag, toggleStatsPanel, PlayerBufferingFix, ourTwitchAdSolutionsVersion */
 
@@ -2628,6 +2936,8 @@ hookFetch();
 console.log('[TwVodNoAdsJCed] hookFetch OK');
 hookVodAdsXHR();
 console.log('[TwVodNoAdsJCed] hookVodAdsXHR OK');
+hookVodAdsDOM();
+console.log('[TwVodNoAdsJCed] hookVodAdsDOM OK');
 removeRestrictions();
 console.log('[TwVodNoAdsJCed] removeRestrictions OK');
 watchDOM();

@@ -22,10 +22,10 @@ let isActivelyStrippingAds = false;
 let localStorageHookFailed = false;
 
 /**
- * Statistiques persistantes (pubs bloquées / VODs débloquées).
- * @type {{adsBlocked: number, vodsUnlocked: number}}
+ * Statistiques persistantes (pubs bloquées / pubs VOD bloquées / VODs débloquées).
+ * @type {{adsBlocked: number, vodAdsBlocked: number, vodsUnlocked: number}}
  */
-const stats = { adsBlocked: 0, vodsUnlocked: 0 };
+const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
 
 /**
  * Ensemble des IDs de VOD déjà débloquées (session en cours).

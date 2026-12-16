@@ -2,7 +2,7 @@
 
 [![Install with Tampermonkey](https://img.shields.io/badge/Install%20with-Tampermonkey-9146FF?style=for-the-badge)](https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js)
 
-![Version](https://img.shields.io/badge/version-1.1.6-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.1.9-9146FF?style=for-the-badge) ![Licence](https://img.shields.io/github/license/Endymi0n74/TwVodNoAdsJCed?style=for-the-badge)
 
 **🇫🇷 Français** · [🇬🇧 English](README.en.md)
 
@@ -12,11 +12,11 @@ Basé sur [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSol
 
 ## ✨ Fonctionnalités
 
-- **Blocage des pubs** — hook du Worker Twitch (méthode vaft) : récupère un stream propre, supprime les segments pub si nécessaire, corrige le buffering. Sur les VODs (pubs côté client, hors m3u8), les requêtes pub vers `edge.ads.twitch.tv` et `amazon-adsystem.com` sont bloquées
+- **Blocage des pubs** — hook du Worker Twitch (méthode vaft) : récupère un stream propre, supprime les segments pub si nécessaire, corrige le buffering. Sur les VODs (pubs côté client, hors m3u8), le script bloque `edge.ads.twitch.tv`, `amazon-adsystem.com` et le circuit Amazon/Tungsten (iframe `aax-eu.amazon-adsystem.com`, scripts `twitch.tv/r/ts`, requêtes `tungsten`) via `fetch`, XHR (hook réinstallé si Twitch le remplace) et les éléments `<script>` / `<iframe>`
 - **VODs sub-only** — bypass usher : quand `usher.ttvnw.net/vod/` renvoie un **403** (VOD réservée aux abonnés), le script construit un playlist CDN direct à partir des métadonnées GQL (`seekPreviewsURL`) → la vidéo se lance
 - **Dé-mute des VODs** — réécriture `-unmuted` → `-muted` dans les playlists cloudfront (récupère les segments avec le son d'origine)
 - **Boutons dans le header Twitch** — `📊 Stats` (panneau déroulant avec les compteurs) et `⏻ ON/OFF` (activation/désactivation du script)
-- **Stats en console** — compteurs persistants (localStorage) : pubs bloquées / VODs débloquées
+- **Stats en console** — compteurs persistants (localStorage) : pubs bloquées / pubs VOD bloquées / VODs débloquées
 
 ## 📦 Installation — guide pas à pas
 
@@ -55,7 +55,7 @@ Basé sur [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSol
   - `🎬 VODs sub-only` — **ON** : débloque les VODs réservées aux abonnés (+ dé-mute les VODs mutées). **OFF** : le paywall Twitch reste affiché
   - Les toggles s'appliquent **immédiatement** (le player se recharge, ou la page si besoin) — aucun rechargement manuel
   - ⚠️ Les **clips et VODs publiques** jouent toujours, quel que soit le toggle VODs (rien à débloquer — normal)
-- **Console (F12)** : résumé des stats au chargement, puis un log à chaque pub bloquée (`📺 Pub bloquée`) et à chaque VOD débloquée (`🎬 VOD sub-only débloquée`)
+- **Console (F12)** : résumé des stats au chargement, puis un log à chaque pub réellement bloquée (`📺 Pub bloquée`) et à chaque VOD débloquée (`🎬 VOD sub-only débloquée`)
 
 ## ⚠️ Attention
 

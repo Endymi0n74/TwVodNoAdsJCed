@@ -6,7 +6,8 @@
          ClientSession, tnsAdsEnabled, tnsVodsEnabled, AdSegmentCache, AdSignifier,
          IsAdStrippingEnabled, SkipPlayerReloadOnHevc, AlwaysReloadPlayerOnAd,
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
-         ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes */
+         ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
+         stats, saveStats, refreshStatsPanel */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -158,6 +159,31 @@ async function getWasmWorkerJsAsync(twitchBlobUrl) {
 }
 
 /**
+ * Compte une pub live bloquée à partir d'un message `UpdateAdBlockBanner` du worker.
+ *
+ * Ne compte et ne loggue que si le worker confirme un blocage réel (`adBlocked`),
+ * une seule fois par épisode publicitaire. Un message `hasAds: false` termine
+ * l'épisode. Une pub simplement détectée (ou qui fuit) n'est jamais comptée.
+ *
+ * @param {Object} data - Message du worker ({ hasAds, adBlocked, ... })
+ * @param {{counted: boolean}} state - État de l'épisode pour ce worker
+ * @returns {boolean} true si la pub vient d'être comptée
+ */
+function handleAdBlockBannerMessage(data, state) {
+    if (!data || !data.hasAds) {
+        if (state) state.counted = false;
+        return false;
+    }
+    if (!data.adBlocked || !state || state.counted) return false;
+    state.counted = true;
+    stats.adsBlocked++;
+    saveStats();
+    refreshStatsPanel();
+    console.log('%c📺 Pub bloquée', 'color:#9146FF', '— total : ' + stats.adsBlocked);
+    return true;
+}
+
+/**
  * Intercepte le constructeur window.Worker de Twitch pour injecter le hook fetch
  * dans le blob du worker. Dérivé de vaft (pixeltris/TwitchAdSolutions).
  *
@@ -260,13 +286,10 @@ function hookWindowWorker() {
             `;
             super(URL.createObjectURL(new Blob([newBlobStr])), options);
             twitchWorkers.push(this);
+            const adBannerState = { counted: false };
             this.addEventListener('message', (e) => {
                 if (e.data.key == 'UpdateAdBlockBanner') {
-                    if (e.data.hasAds && !e.data.isStrippingAdSegments) {
-                        stats.adsBlocked++;
-                        saveStats();
-                        console.log('%c📺 Pub bloquée', 'color:#9146FF', '— total : ' + stats.adsBlocked);
-                    }
+                    handleAdBlockBannerMessage(e.data, adBannerState);
                     updateAdblockBanner(e.data);
                 } else if (e.data.key == 'VodBypassed') {
                     if (e.data.vodId) {
@@ -277,6 +300,7 @@ function hookWindowWorker() {
                     }
                     stats.vodsUnlocked++;
                     saveStats();
+                    refreshStatsPanel();
                     console.log('%c🎬 VOD sub-only débloquée', 'color:#9146FF', '— total : ' + stats.vodsUnlocked);
                 } else if (e.data.key == 'FeatureFlagsAck') {
                     console.log(
