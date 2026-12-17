@@ -357,14 +357,19 @@ function buildBlob(initialFlags) {
         const GQL_BASE_DELAY = 1000;
         let tnsAdsEnabled = ${initialFlags.ads};
         let tnsVodsEnabled = ${initialFlags.vods};
+        let processM3U8Calls = 0;
         function buildVodPlaylist() { return Promise.resolve(new Response('BY-PASSED-PLAYLIST', { status: 200 })); }
         async function processM3U8(url, text) {
+            processM3U8Calls++;
             StreamInfosByUrl[url] = { HasBlockedAdSegments: text.includes('ADSEG.ts') && !url.includes('leak') };
             return text.replace(/ADSEG\.ts/g, 'STRIPPED.ts');
         }
         ${extractHook('isVodAdHost')}
         ${extractHook('isTwitchAdProxyUrl')}
         ${extractHook('removeAdSlotMarkers')}
+        ${extractHook('isM3u8Url')}
+        ${extractHook('isVodMediaPlaylistUrl')}
+        ${extractHook('filterVodPlaylist')}
         ${extractHook()}
         return {
             hookWorkerFetch,
@@ -372,7 +377,9 @@ function buildBlob(initialFlags) {
                 if (v && typeof v.adsEnabled === 'boolean') { tnsAdsEnabled = v.adsEnabled; }
                 if (v && typeof v.vodsEnabled === 'boolean') { tnsVodsEnabled = v.vodsEnabled; }
             },
-            getFlags: function() { return { ads: tnsAdsEnabled, vods: tnsVodsEnabled }; }
+            getFlags: function() { return { ads: tnsAdsEnabled, vods: tnsVodsEnabled }; },
+            getProcessM3U8Calls: function() { return processM3U8Calls; },
+            AdSegmentCache: AdSegmentCache
         };
     `;
     return new Function(scope)();
@@ -380,15 +387,65 @@ function buildBlob(initialFlags) {
 
 async function testGates() {
     const blob = buildBlob({ ads: true, vods: true });
+    const VOD_SSAI = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-AD-URL="https://edge.ads.twitch.tv/ads"',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:2.000,Amazon|123',
+        'https://ads.example/adseg.ts',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/segment/content.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://ads.example/adseg.ts',
+        ''
+    ].join('\n');
+    const VOD_CSAI = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:2.000,live',
+        'https://cdn.example/segment/live.ts',
+        ''
+    ].join('\n');
+    const VOD_CLEAN = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/segment/clean.ts',
+        ''
+    ].join('\n');
+    const VOD_DVR = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,',
+        'https://cdn.example/segment/dvr-content.ts',
+        '#EXTINF:2.000,Amazon|9',
+        'https://ads.example/dvr-ad.ts',
+        ''
+    ].join('\n');
+    const fetchedUrls = [];
     globalThis.fetch = (url) => {
+        if (url && typeof url === 'object' && typeof url.url === 'string') url = url.url;
         url = String(url);
+        fetchedUrls.push(url);
+        if (url.startsWith('data:video/mp4')) return Promise.resolve(new Response('BLANK-MP4', { status: 200 }));
         if (url.includes('usher.ttvnw.net/vod/')) return Promise.resolve(new Response('403', { status: 403 }));
-        if (url.endsWith('.m3u8')) {
+        if (url.includes('/v1/vod/ssai')) return Promise.resolve(new Response(VOD_SSAI, { status: 200 }));
+        if (url.includes('/v1/vod/csai')) return Promise.resolve(new Response(VOD_CSAI, { status: 200 }));
+        if (url.includes('/v1/vod/clean')) return Promise.resolve(new Response(VOD_CLEAN, { status: 200 }));
+        if (url.includes('index-dvr.m3u8')) return Promise.resolve(new Response(VOD_DVR, { status: 200 }));
+        if (url.includes('.m3u8')) {
             const body = url.includes('cloudfront')
                 ? '#EXTM3U\n#EXTINF:2,\nseg-unmuted.ts\n'
                 : '#EXTM3U\n#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-maf-ad",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-stitched-ad",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="ad3",CLASS="twitch-ad-quartile",START-DATE="2026-12-16T00:00:00Z"\n#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-16T00:00:00Z"\n#EXTINF:2,\nADSEG.ts\n';
             return Promise.resolve(new Response(body, { status: 200 }));
         }
+        if (url.includes('segment/')) return Promise.resolve(new Response('CONTENT-SEG', { status: 200 }));
         return Promise.resolve(new Response('nf', { status: 404 }));
     };
     const xhrOpened = [];
@@ -432,6 +489,82 @@ async function testGates() {
         txtLeak.includes('twitch-stitched-ad') && txtLeak.includes('twitch-ad-quartile'),
         'fuite (segments non bloqués) : marqueurs stitched/quartile conservés'
     );
+
+    console.log('  VOD /v1/vod/ SSAI, ads ON → marqueurs retirés, segment pub neutralisé, pas de processM3U8');
+    blob.updateFlags({ adsEnabled: true, vodsEnabled: true });
+    const processBeforeVod = blob.getProcessM3U8Calls();
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/ssai', {});
+    const vodSsaiTxt = await r.text();
+    assert(
+        !vodSsaiTxt.includes('twitch-stitched-ad') && !vodSsaiTxt.includes('twitch-maf-ad'),
+        'VOD SSAI : marqueurs pub retirés'
+    );
+    assert(!vodSsaiTxt.includes('#EXT-X-TWITCH-PREFETCH'), 'VOD SSAI : PREFETCH vidé');
+    assert(
+        vodSsaiTxt.includes('#EXTINF:10.000,live') && vodSsaiTxt.includes('segment/content.ts'),
+        'VOD SSAI : segment de contenu conservé'
+    );
+    assert(blob.getProcessM3U8Calls() === processBeforeVod, 'VOD SSAI : processM3U8 (live) non appelé');
+    r = await hookedFetch('https://ads.example/adseg.ts', {});
+    assert((await r.text()) === 'BLANK-MP4', 'VOD SSAI : segment pub → MP4 vide (cache)');
+    assert(!fetchedUrls.includes('https://ads.example/adseg.ts'), 'VOD SSAI : segment pub jamais requêté sur le réseau');
+    r = await hookedFetch('https://cdn.example/segment/content.ts', {});
+    assert((await r.text()) === 'CONTENT-SEG', 'VOD SSAI : segment de contenu servi normalement');
+
+    console.log('  VOD /v1/vod/ CSAI marquée-live → marqueurs retirés, live intact');
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/csai', {});
+    const vodCsaiTxt = await r.text();
+    assert(
+        !vodCsaiTxt.includes('twitch-stitched-ad') && !vodCsaiTxt.includes('twitch-maf-ad'),
+        'VOD CSAI : marqueurs pub retirés'
+    );
+    assert(
+        vodCsaiTxt.includes('segment/live.ts') && vodCsaiTxt.includes('CLASS="twitch-trigger"'),
+        'VOD CSAI : live et twitch-trigger conservés'
+    );
+    r = await hookedFetch('https://cdn.example/segment/live.ts', {});
+    assert((await r.text()) === 'CONTENT-SEG', 'VOD CSAI : segment live non mis en cache');
+
+    console.log('  VOD /v1/vod/ demandée via Request/URL → filtrée aussi');
+    r = await hookedFetch(new Request('https://euw32.playlist.ttvnw.net/v1/vod/csai'), {});
+    assert(!(await r.text()).includes('twitch-stitched-ad'), 'VOD Request objet : marqueurs pub retirés');
+    r = await hookedFetch(new URL('https://euw32.playlist.ttvnw.net/v1/vod/csai'), {});
+    assert(!(await r.text()).includes('twitch-stitched-ad'), 'VOD URL objet : marqueurs pub retirés');
+
+    console.log('  VOD /v1/vod/ propre → inchangée');
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/clean', {});
+    assert((await r.text()) === VOD_CLEAN, 'VOD propre : playlist strictement inchangée');
+
+    console.log('  ancien index-dvr.m3u8 → filtre VOD, pas processM3U8');
+    const processBeforeDvr = blob.getProcessM3U8Calls();
+    r = await hookedFetch('https://cdn.example/1409221430/1080p60/index-dvr.m3u8', {});
+    const vodDvrTxt = await r.text();
+    assert(
+        !vodDvrTxt.includes('twitch-stitched-ad') && vodDvrTxt.includes('segment/dvr-content.ts'),
+        'DVR : marqueur retiré, contenu conservé'
+    );
+    assert(blob.getProcessM3U8Calls() === processBeforeDvr, 'DVR : processM3U8 (live) non appelé');
+    r = await hookedFetch('https://ads.example/dvr-ad.ts', {});
+    assert((await r.text()) === 'BLANK-MP4', 'DVR : segment pub → MP4 vide');
+
+    console.log('  m3u8 live avec query string (ads ON) → traité (processM3U8)');
+    const processBeforeQuery = blob.getProcessM3U8Calls();
+    r = await hookedFetch('https://video-edge-xxx.hls.ttvnw.net/foo.m3u8?token=1', {});
+    const txtQuery = await r.text();
+    assert(
+        blob.getProcessM3U8Calls() === processBeforeQuery + 1 && txtQuery.includes('STRIPPED.ts'),
+        'm3u8?query : processM3U8 appelé + stripping'
+    );
+
+    console.log('  VOD /v1/vod/ SSAI ads OFF → playlist brut');
+    blob.updateFlags({ adsEnabled: false, vodsEnabled: true });
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/ssai', {});
+    const vodRawOff = await r.text();
+    assert(
+        vodRawOff.includes('twitch-stitched-ad') && vodRawOff.includes('#EXT-X-TWITCH-PREFETCH'),
+        'VOD ads OFF : marqueurs et PREFETCH conservés'
+    );
+    blob.updateFlags({ adsEnabled: true, vodsEnabled: true });
 
     console.log('  XHR / importScripts du worker : pubs bloquées');
     const xhrAd = new XMLHttpRequest();
@@ -493,6 +626,7 @@ async function testGates() {
     for (const adUrl of [
         'https://edge.ads.twitch.tv/ads?bp=midroll',
         'https://s.amazon-adsystem.com/ads',
+        'https://abc.media-amazon.com/ad.mp4',
         'https://www.btd-zaz.tq-tungsten.com/collect/twitchEvent',
         'https://www.twitch.tv/r/ts/?s=abc'
     ]) {

@@ -29,13 +29,18 @@ const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
 
 /**
  * Indique si un hôte appartient au circuit pub vidéo Twitch (edge.ads.twitch.tv,
- * ads.twitch.tv, Amazon Ads, Tungsten).
+ * ads.twitch.tv, Amazon Ads, CDN pub media-amazon.com, Tungsten).
  *
  * @param {string} host - Nom d'hôte en minuscules
  * @returns {boolean} true si l'hôte est un hôte publicitaire
  */
 function isVodAdHost(host) {
-    return /(^|\.)ads\.twitch\.tv$/.test(host) || /(^|\.)amazon-adsystem\.com$/.test(host) || host.includes('tungsten');
+    return (
+        /(^|\.)ads\.twitch\.tv$/.test(host) ||
+        /(^|\.)amazon-adsystem\.com$/.test(host) ||
+        /(^|\.)media-amazon\.com$/.test(host) ||
+        host.includes('tungsten')
+    );
 }
 
 /**

@@ -242,6 +242,7 @@ function hideTwitchAdOverlays() {
     try {
         const adUiSelectors = [
             '[data-test-selector="sda-wrapper"]',
+            '.stream-display-ad__wrapper',
             '[data-a-target="video-ad-label"]',
             '[data-a-target="video-ad-countdown"]',
             '[data-test-selector="ad-banner-default-id"]'

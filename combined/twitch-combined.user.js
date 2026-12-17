@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwVodNoAdsJCed
 // @namespace    https://github.com/Endymi0n74/TwVodNoAdsJCed
-// @version      1.1.11
+// @version      1.1.12
 // @description  Block Twitch ads + watch sub-only VODs (with unmute)
 // @updateURL    https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
 // @downloadURL  https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
@@ -636,7 +636,7 @@ function getAccessToken(channelName, playerType) {
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
          SimulatedAdsDepth, URL, Request, XMLHttpRequest, importScripts, isVodAdHost,
-         isTwitchAdProxyUrl, removeAdSlotMarkers */
+         isTwitchAdProxyUrl, removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -655,8 +655,11 @@ function getAccessToken(channelName, playerType) {
  * 1. Segments dans AdSegmentCache → réponse vidéo vide (pub bloquée)
  * 2. usher.ttvnw.net/vod/ → si 403 et tnsVodsEnabled, buildVodPlaylist() ; sinon passthrough
  * 3. .m3u8 sur cloudfront et tnsVodsEnabled → remplace -unmuted par -muted (dé-mute)
- * 4. .m3u8 (autres) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
- * 5. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
+ * 4. Playlists média VOD (IVS /v1/vod/..., index-dvr.m3u8) → dé-mute cloudfront puis,
+ *    si tnsAdsEnabled, filterVodPlaylist() (marqueurs pubs retirés, segments pubs neutralisés) ;
+ *    jamais processM3U8 (pas de reload/backup live)
+ * 5. .m3u8 (autres, query string tolérée) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
+ * 6. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
  *    recherche d'un backup player sans pubs, remplacement des codecs HEVC si nécessaire
  *
  * @returns {void} Remplace window.fetch dans le scope du worker
@@ -684,9 +687,45 @@ function hookWorkerFetch() {
             return false;
         }
     };
+    const fetchVodPlaylist = function (playlistUrl, fetchArg, options) {
+        return new Promise(function (resolve, reject) {
+            const processAfter = async function (response) {
+                if (response.status === 200) {
+                    let m3u8Text = await response.text();
+                    if (playlistUrl.includes('cloudfront') && tnsVodsEnabled) {
+                        // TwitchNoSub trick: muted VOD segments are served under '-unmuted' names,
+                        // the original-audio versions exist as '-muted' — swap to unmute VODs
+                        m3u8Text = m3u8Text.replace(/-unmuted/g, '-muted');
+                    }
+                    if (tnsAdsEnabled) {
+                        m3u8Text = filterVodPlaylist(m3u8Text, playlistUrl);
+                    }
+                    resolve(new Response(m3u8Text));
+                } else {
+                    resolve(response);
+                }
+            };
+            const send = function () {
+                return realFetch(fetchArg, options)
+                    .then(function (response) {
+                        processAfter(response);
+                    })
+                    ['catch'](function (err) {
+                        reject(err);
+                    });
+            };
+            send();
+        });
+    };
     fetch = async function (url, options) {
         if (isBlockedAdUrl(url)) {
             return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (typeof url !== 'string') {
+            const nonStringUrl = getAdCheckUrl(url);
+            if (nonStringUrl && isVodMediaPlaylistUrl(nonStringUrl)) {
+                return fetchVodPlaylist(nonStringUrl, url, options);
+            }
         }
         if (typeof url === 'string') {
             if (AdSegmentCache.has(url)) {
@@ -733,7 +772,10 @@ function hookWorkerFetch() {
                     send();
                 });
             }
-            if (url.endsWith('m3u8')) {
+            if (isVodMediaPlaylistUrl(url)) {
+                return fetchVodPlaylist(url, url, options);
+            }
+            if (isM3u8Url(url)) {
                 return new Promise(function (resolve, reject) {
                     const processAfter = async function (response) {
                         if (response.status === 200) {
@@ -1002,7 +1044,7 @@ function hookWorkerFetch() {
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
          ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
          stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl,
-         removeAdSlotMarkers */
+         removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -1214,6 +1256,9 @@ function hookWindowWorker() {
                 ${isVodAdHost.toString()}
                 ${isTwitchAdProxyUrl.toString()}
                 ${removeAdSlotMarkers.toString()}
+                ${isM3u8Url.toString()}
+                ${isVodMediaPlaylistUrl.toString()}
+                ${filterVodPlaylist.toString()}
                 ${hookWorkerFetch.toString()}
                 ${declareOptions.toString()}
                 ${getAccessToken.toString()}
@@ -1460,6 +1505,151 @@ function removeAdSlotMarkers(textStr, includeStitched) {
         }
         return line;
     });
+}
+
+/**
+ * Indique si une URL est un playlist m3u8, même avec une query string.
+ *
+ * @param {string} url - URL à tester
+ * @returns {boolean} true si le chemin se termine par .m3u8
+ */
+function isM3u8Url(url) {
+    if (typeof url !== 'string') return false;
+    try {
+        return new URL(url, 'https://www.twitch.tv/').pathname.toLowerCase().endsWith('.m3u8');
+    } catch (err) {
+        return url.toLowerCase().includes('.m3u8');
+    }
+}
+
+/**
+ * Indique si une URL est un playlist média de VOD (replay).
+ *
+ * Les VOD récentes utilisent des playlists IVS `/v1/vod/<opaque>` sans
+ * extension `.m3u8` ; les anciennes utilisent `index-dvr.m3u8` ou un chemin
+ * `/vod/`. Les playlists master usher (`usher.ttvnw.net/vod/...`) et les
+ * playlists live `/channel/hls/` sont exclues.
+ *
+ * @param {string} url - URL à tester
+ * @returns {boolean} true si l'URL est un playlist média de VOD
+ */
+function isVodMediaPlaylistUrl(url) {
+    if (typeof url !== 'string') return false;
+    let parsed;
+    try {
+        parsed = new URL(url, 'https://www.twitch.tv/');
+    } catch (err) {
+        return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'usher.ttvnw.net' || host.endsWith('.usher.ttvnw.net')) return false;
+    if (pathname.includes('/channel/hls/') || pathname.includes('picture-by-picture')) return false;
+    if (pathname.startsWith('/v1/vod/')) return true;
+    if (pathname.includes('/vod/') && pathname.endsWith('.m3u8')) return true;
+    if (pathname.endsWith('/index-dvr.m3u8')) return true;
+    return false;
+}
+
+/**
+ * Filtre un playlist média de VOD (replay) contre les pubs Twitch.
+ *
+ * Les VOD récentes sont servies par des playlists IVS `/v1/vod/...` que
+ * `processM3U8` (prévu pour le live) ne traite pas. Ce filtre dédié :
+ * - retire les marqueurs pub `#EXT-X-DATERANGE` (twitch-stitched-ad,
+ *   twitch-maf-ad, twitch-ad-quartile, X-TV-TWITCH-AD-*) et `#EXT-X-CUE-OUT`,
+ *   ce qui empêche le player IVS d'afficher son UI pub et de déclencher une
+ *   coupure CSAI à partir des marqueurs du playlist ;
+ * - neutralise les attributs `X-TV-TWITCH-AD-*-URL` restants ;
+ * - repère les segments pub (titres `Amazon|…`, `DCM|…`, `FT|…`, numériques,
+ *   segments `/adsquared/`, `/_404/`, `/processing`, ou titre non `live`
+ *   lorsqu'un marqueur `twitch-stitched` / `EXT-X-CUE-OUT` est présent), les ajoute à AdSegmentCache (le hook
+ *   fetch renvoie alors un MP4 vide à leur place) et vide les lignes PREFETCH ;
+ * - laisse intactes les playlists sans marqueur (cas normal) et les masters.
+ *
+ * Ne référence que des variables disponibles dans le blob Worker.
+ *
+ * @param {string} textStr - Contenu du playlist m3u8
+ * @param {string} [playlistUrl] - URL du playlist (pour résoudre les URLs relatives)
+ * @returns {string} Playlist filtré (inchangé si aucune pub)
+ */
+function filterVodPlaylist(textStr, playlistUrl) {
+    if (typeof textStr !== 'string' || !textStr) return textStr;
+    const hasMafMarker = textStr.includes('twitch-maf-ad');
+    const hasAdAttrs = textStr.includes('X-TV-TWITCH-AD');
+    const hasStitchedMarker = /twitch-stitched|EXT-X-CUE-OUT/i.test(textStr);
+    const hasExplicitAdTitle = /,\s*(?:Amazon\||DCM\||FT\||stitched)/i.test(textStr) || /,\s*\d{6,}\s*$/m.test(textStr);
+    const hasAdUriPattern = /\/adsquared\/|\/_404\/|\/processing/i.test(textStr);
+    if (!hasMafMarker && !hasAdAttrs && !hasStitchedMarker && !hasExplicitAdTitle && !hasAdUriPattern) {
+        return textStr;
+    }
+    if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) {
+        return textStr;
+    }
+    const adBreakMarked = hasStitchedMarker;
+    const lines = textStr.replaceAll('\r', '').split('\n');
+    const out = [];
+    let hasAdSegments = false;
+    let newAdSegments = 0;
+    let removedMarkers = 0;
+    const newAdUrl = 'https://twitch.tv';
+    for (let i = 0; i < lines.length; i++) {
+        let line = lines[i];
+        line = line
+            .replaceAll(/(X-TV-TWITCH-AD(?:-[A-Z]+)*-URLS?=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
+            .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
+        if (line.startsWith('#EXT-X-DATERANGE:')) {
+            if (
+                /CLASS="(?:twitch-stitched-ad|twitch-stitched[^"]*|twitch-ad-quartile|twitch-maf-ad)"|X-TV-TWITCH-AD/i.test(
+                    line
+                )
+            ) {
+                removedMarkers++;
+                continue;
+            }
+        }
+        if (/^#EXT-X-CUE-(?:OUT|IN)\b/i.test(line)) {
+            removedMarkers++;
+            continue;
+        }
+        if (line.startsWith('#EXTINF')) {
+            const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+            const uri = nextLine.trim();
+            const commaIdx = line.indexOf(',');
+            const title = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
+            const isAdTitle = /^(?:Amazon|DCM|FT\||stitched)/i.test(title) || /^\d{6,}$/.test(title);
+            const isAdUri = /\/adsquared\/|\/_404\/|\/processing/i.test(uri);
+            const isAd = isAdTitle || isAdUri || (adBreakMarked && title !== '' && !/^live\b/i.test(title));
+            if (isAd) {
+                hasAdSegments = true;
+                if (uri && uri.charAt(0) !== '#') {
+                    let cacheUrl = uri;
+                    if (!/^https?:\/\//i.test(uri) && playlistUrl) {
+                        try {
+                            cacheUrl = new URL(uri, playlistUrl).href;
+                        } catch (err) {
+                            cacheUrl = uri;
+                        }
+                    }
+                    if (!AdSegmentCache.has(cacheUrl) && !AdSegmentCache.has(uri)) {
+                        newAdSegments++;
+                    }
+                    AdSegmentCache.set(cacheUrl, Date.now());
+                    if (cacheUrl !== uri) AdSegmentCache.set(uri, Date.now());
+                }
+            }
+        }
+        out.push(line);
+    }
+    if (!hasAdSegments && removedMarkers === 0) return textStr;
+    let result = out.join('\n');
+    if (hasAdSegments) {
+        result = result.replace(/^#EXT-X-TWITCH-PREFETCH:[^\r\n]*$/gm, '');
+    }
+    if (newAdSegments > 0) {
+        console.log('[TwVodNoAdsJCed] Pub VOD (m3u8) bloquée — ' + newAdSegments + ' segment(s) pub neutralisé(s)');
+    }
+    return result;
 }
 
 /**
@@ -1978,6 +2168,7 @@ function hideTwitchAdOverlays() {
     try {
         const adUiSelectors = [
             '[data-test-selector="sda-wrapper"]',
+            '.stream-display-ad__wrapper',
             '[data-a-target="video-ad-label"]',
             '[data-a-target="video-ad-countdown"]',
             '[data-test-selector="ad-banner-default-id"]'
@@ -2181,13 +2372,18 @@ const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
 
 /**
  * Indique si un hôte appartient au circuit pub vidéo Twitch (edge.ads.twitch.tv,
- * ads.twitch.tv, Amazon Ads, Tungsten).
+ * ads.twitch.tv, Amazon Ads, CDN pub media-amazon.com, Tungsten).
  *
  * @param {string} host - Nom d'hôte en minuscules
  * @returns {boolean} true si l'hôte est un hôte publicitaire
  */
 function isVodAdHost(host) {
-    return /(^|\.)ads\.twitch\.tv$/.test(host) || /(^|\.)amazon-adsystem\.com$/.test(host) || host.includes('tungsten');
+    return (
+        /(^|\.)ads\.twitch\.tv$/.test(host) ||
+        /(^|\.)amazon-adsystem\.com$/.test(host) ||
+        /(^|\.)media-amazon\.com$/.test(host) ||
+        host.includes('tungsten')
+    );
 }
 
 /**
@@ -3347,7 +3543,7 @@ function injectHeaderButtons(disabledOnly) {
  * VERSION (source unique). Sert aux logs de démarrage / diagnostic.
  * @type {string}
  */
-const ourScriptVersion = '1.1.11';
+const ourScriptVersion = '1.1.12';
 
 /**
  * Détection de conflit avec une autre version du script.

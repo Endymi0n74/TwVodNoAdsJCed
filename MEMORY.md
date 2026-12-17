@@ -5,7 +5,7 @@
 ## État actuel
 
 - **Répertoire de travail :** `D:\codex\TwVodNoAdsJCed`
-- **Version :** 1.1.11 (source unique : fichier `VERSION` ; commitée `87f42ef`, poussée, tag `v1.1.11` + release GitHub Latest publiée ; asset `twitch-combined.user.js` 150 018 o, sha256 `747816930a4f8e0529bdfa658702a1638ad8c51b78a406a9d1dee565940556d1`)
+- **Version :** 1.1.12 en préparation locale (source unique : fichier `VERSION` ; correctif pubs VOD non commité/poussé). Dernière version publiée : 1.1.11 (commit `87f42ef`, poussée, tag `v1.1.11` + release GitHub Latest)
 - **Statut :** build modulaire opérationnel, tous les tests OK
 
 ## Structure (modulaire)
@@ -24,7 +24,7 @@ D:\codex\TwVodNoAdsJCed/
 │   └── version.test.js               # Tests source unique de version (10 assertions, build en dossier temporaire)
 ├── combined/
 │   ├── twitch-combined.user.js # Généré par build.js (à installer dans Tampermonkey)
-│   ├── test-buildVodPlaylist.js # Harness de test Node (133 assertions)
+│   ├── test-buildVodPlaylist.js # Harness de test Node (152 assertions)
 │   └── test-unit.js             # Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest + hooks VOD)
 ├── src/
 │   ├── core/
@@ -44,7 +44,7 @@ D:\codex\TwVodNoAdsJCed/
 │   │   ├── access-token.js      # getAccessToken (PlaybackAccessToken)
 │   │   ├── fetch-worker.js      # hookWorkerFetch (hook fetch dans le worker)
 │   │   ├── worker-utils.js      # hookWindowWorker (injection Worker blob)
-│   │   ├── ads.js               # stripAdSegments, processM3U8, getStreamUrlForResolution
+│   │   ├── ads.js               # stripAdSegments, processM3U8, getStreamUrlForResolution, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist
 │   │   ├── player.js            # getPlayerAndState, doTwitchPlayerTask, monitorPlayerBuffering
 │   │   ├── fetch-hook.js        # hookFetch (contexte page), shouldBlockVodAdRequest + hookVodAdsXHR (garde anti-remplacement) + hookVodAdsDOM (pubs VOD : Amazon/Tungsten/r/ts), handleWorkerFetchRequest
 │   │   └── storage.js           # stats (adsBlocked, vodAdsBlocked, vodsUnlocked), saveStats, logStats, kill-switches, applyFeatureFlag
@@ -61,8 +61,8 @@ D:\codex\TwVodNoAdsJCed/
 | `node scripts/version.test.js` | Vérifie la source unique de version (VERSION, package.json/lock sans version, placeholder, build, badges dynamiques) |
 | `node scripts/extract-release-notes.test.js` | Vérifie l'extraction des notes de release depuis `CHANGELOG.md` |
 | `node --check combined/twitch-combined.user.js` | Vérification syntaxe JS |
-| `node combined/test-buildVodPlaylist.js` | Tests du bypass VOD + portes pubs/VODs + blocage CSAI worker (133 assertions) |
-| `node combined/test-unit.js` | Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest VOD + live + hooks + garde XHR + hookVodAdsDOM complet + worker, panneau stats, removeAdSlotMarkers, hideTwitchAdOverlays — 205 assertions) |
+| `node combined/test-buildVodPlaylist.js` | Tests du bypass VOD + portes pubs/VODs (dont filtrage playlists VOD) + blocage CSAI worker (152 assertions) |
+| `node combined/test-unit.js` | Tests unitaires (stripAdSegments, parseAttributes, hookFetch, shouldBlockVodAdRequest VOD + live + hooks + garde XHR + hookVodAdsDOM complet + worker, panneau stats, removeAdSlotMarkers, hideTwitchAdOverlays, filterVodPlaylist — 235 assertions) |
 | `npm run lint` | ESLint sur `src/` et `build.js` |
 | `npm run format` | Prettier sur `src/` et `build.js` |
 
@@ -84,6 +84,8 @@ D:\codex\TwVodNoAdsJCed/
 6. **Taille du .user.js** : les JSDoc sont inclus dans le fichier généré (95.4 Ko). Acceptable pour Tampermonkey.
 
 ## Correctifs récents
+
+- **Pubs VOD : playlists IVS `/v1/vod/...` filtrées (v1.1.12, ads.js + fetch-worker.js + worker-utils.js + player.js)** : les VOD récentes utilisent des playlists média IVS `https://euwXX.playlist.ttvnw.net/v1/vod/<opaque>` sans `.m3u8`, ignorées par `hookWorkerFetch` (`url.endsWith('m3u8')`) ; les marqueurs pub atteignaient donc le player IVS malgré le blocage CSAI. Nouvelle branche VOD dans `hookWorkerFetch` (`isVodMediaPlaylistUrl` : `/v1/vod/...`, `index-dvr.m3u8`, `/vod/...m3u8` hors usher ; `isM3u8Url` : `.m3u8` par `pathname`, query tolérée) : dé-mute cloudfront conservé puis `filterVodPlaylist(m3u8Text, url)` si `tnsAdsEnabled`, jamais `processM3U8` (pas de reload/backup live). `filterVodPlaylist` retire les DATERANGE pub (`twitch-stitched-ad`, `twitch-stitched*`, `twitch-ad-quartile`, `twitch-maf-ad`, `X-TV-TWITCH-AD-*`), `EXT-X-CUE-OUT`/`CUE-IN`, neutralise les attributs `X-TV-TWITCH-AD-*-URL(s)` / `-CLICK-TRACKING-URL`, repère les segments pub (`Amazon|`, `DCM|`, `FT|`, titre numérique, URLs `/adsquared/`, `/_404/`, `/processing`, ou titre non `live` avec marqueur pub), les met dans `AdSegmentCache` (MP4 vide, sans requête réseau) et vide les `PREFETCH` ; playlists propres et masters inchangées, `twitch-trigger` conservé, contenu à titre vide des anciens DVR préservé, pas de purge 120 s du cache côté VOD. Log `Pub VOD (m3u8) bloquée — N segment(s) pub neutralisé(s)` par lot de nouveaux segments. `hideTwitchAdOverlays` masque aussi `.stream-display-ad__wrapper`. Fonctions ajoutées au blob Worker dans `worker-utils.js` et aux stubs de `testWorkerAdBlockWiring`. Après audit : branche VOD étendue aux objets `Request`/`URL`, `isVodAdHost` bloque aussi `media-amazon.com` (créatifs Amazon), critère « titre non `live` » limité aux marqueurs `twitch-stitched`/`EXT-X-CUE-OUT` (un `twitch-maf-ad` seul retire le marqueur sans classer les segments), JSDoc de `getStreamUrlForResolution` restauré et numérotation du commentaire `hookWorkerFetch` corrigée. Vérifié : 235 assertions unitaires + 152 assertions harness, ESLint 0 erreur, build OK, Edge headless sur VOD 2959698980 (lecture sans erreur player, `filterVodPlaylist` présent dans les workers réels et filtre un playlist marqué synthétique). Non publié (pas de commit/push/tag).
 
 - **Version unifiée dans `VERSION` (source unique)** — commit `fe12a9b`, poussé sur `origin/master`, CI verte (étape `Test version single source`) : `VERSION` (X.Y.Z) est désormais la seule source de la version userscript. `build.js` lit `VERSION`, l'injecte dans `@version` de l'en-tête et remplace le placeholder `__SCRIPT_VERSION__` de `src/main.js` (`ourScriptVersion`), puis vérifie que les deux sont présents dans le fichier généré. `package.json` et `package-lock.json` n'ont plus de champ `version` (npm ci fonctionne sans). Les badges README (FR/EN) utilisent le badge dynamique shields.io `github/v/release` (plus de version en dur). `scripts/extract-release-notes.test.js` lit `VERSION` pour vérifier la section CHANGELOG courante. Nouveau test `scripts/version.test.js` (10 assertions : format VERSION, absence de version dans package.json/package-lock, placeholder dans src/main.js, build réel en dossier temporaire avec injection `@version` + `ourScriptVersion`, échec si VERSION invalide/absent ou placeholder absent, version dans le build courant, badges dynamiques) exécuté par la CI et le workflow Release. Workflow Release : vérifie `VERSION` == tag avant build, puis `@version` construit == tag après build. Pour une release : modifier `VERSION` + ajouter la section `CHANGELOG.md`, puis taguer `vX.Y.Z`.
 

@@ -334,6 +334,17 @@ console.log('\n▶ shouldBlockVodAdRequest');
         embedPage.shouldBlockVodAdRequest('https://player.twitch.tv/r/ts/ads.js', 'script') === true,
         'player embarqué : script /r/ts bloqué'
     );
+
+    const amazonMediaPage = makeBlocker({ pathname: '/videos/1234567890', hostname: 'www.twitch.tv', ads: true });
+    assert(
+        amazonMediaPage.shouldBlockVodAdRequest('https://abc.media-amazon.com/ad.mp4', 'fetch') === true,
+        'CDN pub media-amazon.com bloqué sur /videos/<id>'
+    );
+    assert(
+        amazonMediaPage.shouldBlockVodAdRequest('https://notmedia-amazon.com/ad.mp4', 'fetch') === false,
+        'hôte media-amazon usurpé non bloqué'
+    );
+    assert(amazonMediaPage.stats.vodAdsBlocked === 1, 'media-amazon.com : compteur vodAdsBlocked = 1');
 })();
 
 // ─── 5. Intégration : hookFetch rejette les pubs VOD + hookVodAdsXHR redirige ───
@@ -1273,6 +1284,9 @@ function testWorkerAdBlockWiring() {
         function getStreamUrlForResolution() {}
         function processM3U8() {}
         function removeAdSlotMarkers() {}
+        function isM3u8Url() {}
+        function isVodMediaPlaylistUrl() {}
+        function filterVodPlaylist() {}
         function hookWorkerFetch() {}
         function isVodAdHost() {}
         function isTwitchAdProxyUrl() {}
@@ -1419,6 +1433,7 @@ function testHideTwitchAdOverlays() {
         };
     }
     const sda = makeEl();
+    const displayAd = makeEl();
     const label = makeEl();
     const countdown = makeEl();
     const banner = makeEl();
@@ -1436,6 +1451,7 @@ function testHideTwitchAdOverlays() {
     const emptyLabeledVideo = makeEl({ currentSrc: '', attrs: { 'aria-label': 'Video advertisement' } });
     const bySelector = {
         '[data-test-selector="sda-wrapper"]': [sda],
+        '.stream-display-ad__wrapper': [displayAd],
         '[data-a-target="video-ad-label"]': [label],
         '[data-a-target="video-ad-countdown"]': [countdown],
         '[data-test-selector="ad-banner-default-id"]': [banner],
@@ -1475,6 +1491,10 @@ function testHideTwitchAdOverlays() {
 
     env.hideTwitchAdOverlays();
     assert(sda.style.display === 'none' && sda.style.props.display.priority === 'important', 'SDA wrapper masqué');
+    assert(
+        displayAd.style.display === 'none' && displayAd.style.props.display.priority === 'important',
+        'wrapper stream-display-ad masqué'
+    );
     assert(label.style.display === 'none' && countdown.style.display === 'none', 'étiquette + compte à rebours pubs masqués');
     assert(banner.style.display === 'none', 'bandeau pub par défaut masqué');
     assert(adOverlay.style.display === 'none', 'carte « pause publicitaire » (ax-overlay) masquée');
@@ -1524,6 +1544,224 @@ function testHideTwitchAdOverlays() {
     assert(normalOverlay.style.display === 'none', 'stripping actif : ax-overlay masquée');
 }
 
+// ─── 14. filterVodPlaylist / isVodMediaPlaylistUrl / isM3u8Url (pubs VOD) ───
+function testVodPlaylistFiltering() {
+    console.log('\n▶ filterVodPlaylist (pubs VOD /v1/vod/ et index-dvr.m3u8)');
+    const funcs = ['isM3u8Url', 'isVodMediaPlaylistUrl', 'filterVodPlaylist']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const logs = [];
+    const sandboxSrc = `
+        const AdSegmentCache = new Map();
+        const console = { log: (...args) => __logs.push(args.join(' ')) };
+        ${funcs}
+        return { isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist, AdSegmentCache };
+    `;
+    const env = new Function('__logs', sandboxSrc)(logs);
+
+    assert(
+        env.isVodMediaPlaylistUrl('https://euw32.playlist.ttvnw.net/v1/vod/abc123') === true &&
+            env.isVodMediaPlaylistUrl('https://euw32.playlist.ttvnw.net/v1/vod/abc123?x=1') === true,
+        'isVodMediaPlaylistUrl : playlist IVS /v1/vod/ (avec ou sans query)'
+    );
+    assert(
+        env.isVodMediaPlaylistUrl('https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/index-dvr.m3u8') === true &&
+            env.isVodMediaPlaylistUrl('https://d2nvs319pecx5r.cloudfront.net/1409221430/chunked/index-dvr.m3u8?x=1') ===
+                true,
+        'isVodMediaPlaylistUrl : ancien index-dvr.m3u8 (avec ou sans query)'
+    );
+    assert(
+        env.isVodMediaPlaylistUrl('https://usher.ttvnw.net/vod/v2/2959698980.m3u8') === false &&
+            env.isVodMediaPlaylistUrl('https://video-weaver.ttvnw.net/v1/playlist/abc.m3u8') === false &&
+            env.isVodMediaPlaylistUrl('https://video-weaver.ttvnw.net/v1/channel/hls/foo.m3u8') === false &&
+            env.isVodMediaPlaylistUrl('https://gql.twitch.tv/gql') === false &&
+            env.isVodMediaPlaylistUrl(null) === false,
+        'isVodMediaPlaylistUrl : master usher, live et non-playlist exclus'
+    );
+    assert(
+        env.isM3u8Url('https://video-edge-xxx.hls.ttvnw.net/foo.m3u8?token=1') === true &&
+            env.isM3u8Url('https://video-edge-xxx.hls.ttvnw.net/foo.m3u8') === true &&
+            env.isM3u8Url('https://euw32.playlist.ttvnw.net/v1/vod/abc123') === false &&
+            env.isM3u8Url(null) === false,
+        'isM3u8Url : détecte .m3u8 même avec query string'
+    );
+
+    console.log('  playlist VOD propre /v1/vod/ → inchangée');
+    const clean = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-DATERANGE:ID="timestamp",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-STREAM-SOURCE="live"',
+        '#EXT-X-DATERANGE:ID="session",CLASS="twitch-session",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,live',
+        'https://e809666c09e5.j.cloudfront.hls.ttvnw.net/v1/segment/clean1',
+        '#EXTINF:10.000,live',
+        'https://e809666c09e5.j.cloudfront.hls.ttvnw.net/v1/segment/clean2',
+        ''
+    ].join('\n');
+    const cleanOut = env.filterVodPlaylist(clean, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(cleanOut === clean, 'playlist propre : texte strictement inchangé');
+    assert(env.AdSegmentCache.size === 0 && logs.length === 0, 'playlist propre : aucun cache ni log');
+
+    console.log('  playlist VOD SSAI marquée (segments Amazon|/DCM|/FT|/numérique/adsquared)');
+    const ssai = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-AD-URL="https://edge.ads.twitch.tv/2018-01-01/ads?x=1",X-TV-TWITCH-AD-CLICK-TRACKING-URL="https://ads.twitch.tv/click"',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-AD-AD-SESSION-ID="sess"',
+        '#EXT-X-DATERANGE:ID="ad3",CLASS="twitch-ad-quartile",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-CUE-OUT:30.000',
+        '#EXTINF:2.000,Amazon|12345',
+        'https://ads.example/a1.ts',
+        '#EXTINF:2.000,DCM|99',
+        'https://ads.example/a2.ts',
+        '#EXTINF:2.000,FT|777',
+        'https://ads.example/a3.ts',
+        '#EXTINF:2.000,1234567890',
+        'https://ads.example/a4.ts',
+        '#EXTINF:2.000,',
+        'https://ads.example/adsquared/seg.ts',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/content1.ts',
+        '#EXT-X-CUE-IN',
+        '#EXT-X-TWITCH-PREFETCH:https://ads.example/a1.ts',
+        ''
+    ].join('\n');
+    const ssaiOut = env.filterVodPlaylist(ssai, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(
+        !ssaiOut.includes('twitch-stitched-ad') &&
+            !ssaiOut.includes('twitch-maf-ad') &&
+            !ssaiOut.includes('twitch-ad-quartile'),
+        'SSAI : marqueurs pub stitched/maf/quartile retirés'
+    );
+    assert(
+        !ssaiOut.includes('X-TV-TWITCH-AD-URL') &&
+            !ssaiOut.includes('X-TV-TWITCH-AD-CLICK-TRACKING-URL') &&
+            !ssaiOut.includes('X-TV-TWITCH-AD-AD-SESSION-ID'),
+        'SSAI : attributs X-TV-TWITCH-AD-* absents du playlist servi'
+    );
+    assert(
+        !ssaiOut.includes('#EXT-X-CUE-OUT') &&
+            !ssaiOut.includes('#EXT-X-CUE-IN') &&
+            !ssaiOut.includes('#EXT-X-TWITCH-PREFETCH'),
+        'SSAI : CUE-OUT/CUE-IN et PREFETCH retirés'
+    );
+    assert(ssaiOut.includes('CLASS="twitch-trigger"'), 'SSAI : marqueur twitch-trigger conservé');
+    assert(
+        ssaiOut.includes('#EXTINF:10.000,live\nhttps://cdn.example/content1.ts'),
+        'SSAI : segment de contenu live conservé'
+    );
+    assert(
+        env.AdSegmentCache.has('https://ads.example/a1.ts') &&
+            env.AdSegmentCache.has('https://ads.example/a2.ts') &&
+            env.AdSegmentCache.has('https://ads.example/a3.ts') &&
+            env.AdSegmentCache.has('https://ads.example/a4.ts') &&
+            env.AdSegmentCache.has('https://ads.example/adsquared/seg.ts') &&
+            !env.AdSegmentCache.has('https://cdn.example/content1.ts'),
+        'SSAI : les 5 segments pub mis en cache (MP4 vide), contenu non caché'
+    );
+    assert(
+        logs.length === 1 && logs[0].includes('Pub VOD (m3u8) bloquée') && logs[0].includes('5 segment(s)'),
+        'SSAI : un seul log avec le nombre de segments pub neutralisés'
+    );
+    env.filterVodPlaylist(ssaiOut, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(logs.length === 1, 'SSAI : re-filtrage du même playlist sans nouveau log');
+
+    console.log('  playlist VOD CSAI marquée-live (marqueurs seuls, segments live)');
+    const csai = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-AD-URL="https://edge.ads.twitch.tv/ads"',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:2.000,live',
+        'https://cdn.example/live-a.ts',
+        '#EXTINF:2.000,live',
+        'https://cdn.example/live-b.ts',
+        ''
+    ].join('\n');
+    const csaiOut = env.filterVodPlaylist(csai, 'https://euw32.playlist.ttvnw.net/v1/vod/csai');
+    assert(
+        !csaiOut.includes('twitch-stitched-ad') &&
+            !csaiOut.includes('twitch-maf-ad') &&
+            !csaiOut.includes('X-TV-TWITCH-AD-URL'),
+        'CSAI : marqueurs pub retirés du playlist servi'
+    );
+    assert(
+        csaiOut.includes('#EXTINF:2.000,live\nhttps://cdn.example/live-a.ts') &&
+            csaiOut.includes('#EXTINF:2.000,live\nhttps://cdn.example/live-b.ts'),
+        'CSAI : segments live conservés'
+    );
+    assert(
+        !env.AdSegmentCache.has('https://cdn.example/live-a.ts') &&
+            !env.AdSegmentCache.has('https://cdn.example/live-b.ts'),
+        'CSAI : aucun segment live mis en cache'
+    );
+    assert(logs.length === 1, 'CSAI : aucun nouveau log (pas de segment pub)');
+
+    console.log('  twitch-maf-ad seul (playlist propre) → marqueur retiré, titre non live non classé pub');
+    const mafOnly = [
+        '#EXTM3U',
+        '#EXT-X-DATERANGE:ID="ad",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,custom-title',
+        'https://cdn.example/custom.ts',
+        ''
+    ].join('\n');
+    const mafOut = env.filterVodPlaylist(mafOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/maf');
+    assert(!mafOut.includes('twitch-maf-ad'), 'maf seul : marqueur retiré');
+    assert(!env.AdSegmentCache.has('https://cdn.example/custom.ts'), 'maf seul : segment conservé (pas de faux positif)');
+
+    console.log('  ancien DVR index-dvr.m3u8 avec pub SSAI (contenu à titre vide)');
+    const dvr = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,',
+        'https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/content-dvr.ts',
+        '#EXTINF:2.000,Amazon|555',
+        'https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/ad-dvr.ts',
+        ''
+    ].join('\n');
+    const dvrOut = env.filterVodPlaylist(
+        dvr,
+        'https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/index-dvr.m3u8'
+    );
+    assert(!dvrOut.includes('twitch-stitched-ad'), 'DVR : marqueur pub retiré');
+    assert(
+        env.AdSegmentCache.has('https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/ad-dvr.ts') &&
+            !env.AdSegmentCache.has('https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/content-dvr.ts'),
+        'DVR : segment pub mis en cache, segment de contenu à titre vide non caché'
+    );
+    assert(dvrOut.includes('content-dvr.ts'), 'DVR : segment de contenu conservé');
+
+    console.log('  URL de segment pub relative résolue contre le playlist');
+    const rel = [
+        '#EXTM3U',
+        '#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:2.000,Amazon|1',
+        'adrel.ts',
+        '#EXTINF:10.000,live',
+        'live.ts',
+        ''
+    ].join('\n');
+    const relOut = env.filterVodPlaylist(rel, 'https://euw32.playlist.ttvnw.net/v1/vod/hash');
+    assert(
+        env.AdSegmentCache.has('https://euw32.playlist.ttvnw.net/v1/vod/adrel.ts') &&
+            env.AdSegmentCache.has('adrel.ts') &&
+            relOut.includes('live.ts'),
+        'segment pub relatif : URL absolue et brute mises en cache'
+    );
+
+    const master =
+        '#EXTM3U\n#EXT-X-DATERANGE:ID="a",CLASS="twitch-stitched-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nchunked.m3u8\n';
+    assert(env.filterVodPlaylist(master, 'https://usher.ttvnw.net/vod/x.m3u8') === master, 'master : inchangé');
+    assert(env.filterVodPlaylist(null, 'https://x') === null, 'entrée non-string : retournée telle quelle');
+}
+
 // ─── Lancement ───
 (async function main() {
     testStatsPanel();
@@ -1534,6 +1772,7 @@ function testHideTwitchAdOverlays() {
     testWorkerAdBlockWiring();
     testRemoveAdSlotMarkers();
     testHideTwitchAdOverlays();
+    testVodPlaylistFiltering();
     await testHookFetch();
     await testVodAdHooks();
     await testProcessM3U8AdBlockedFlag();

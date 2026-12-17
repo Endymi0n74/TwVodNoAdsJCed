@@ -8,7 +8,7 @@
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
          ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
          stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl,
-         removeAdSlotMarkers */
+         removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -220,6 +220,9 @@ function hookWindowWorker() {
                 ${isVodAdHost.toString()}
                 ${isTwitchAdProxyUrl.toString()}
                 ${removeAdSlotMarkers.toString()}
+                ${isM3u8Url.toString()}
+                ${isVodMediaPlaylistUrl.toString()}
+                ${filterVodPlaylist.toString()}
                 ${hookWorkerFetch.toString()}
                 ${declareOptions.toString()}
                 ${getAccessToken.toString()}

@@ -6,7 +6,7 @@
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
          SimulatedAdsDepth, URL, Request, XMLHttpRequest, importScripts, isVodAdHost,
-         isTwitchAdProxyUrl, removeAdSlotMarkers */
+         isTwitchAdProxyUrl, removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -25,8 +25,11 @@
  * 1. Segments dans AdSegmentCache → réponse vidéo vide (pub bloquée)
  * 2. usher.ttvnw.net/vod/ → si 403 et tnsVodsEnabled, buildVodPlaylist() ; sinon passthrough
  * 3. .m3u8 sur cloudfront et tnsVodsEnabled → remplace -unmuted par -muted (dé-mute)
- * 4. .m3u8 (autres) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
- * 5. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
+ * 4. Playlists média VOD (IVS /v1/vod/..., index-dvr.m3u8) → dé-mute cloudfront puis,
+ *    si tnsAdsEnabled, filterVodPlaylist() (marqueurs pubs retirés, segments pubs neutralisés) ;
+ *    jamais processM3U8 (pas de reload/backup live)
+ * 5. .m3u8 (autres, query string tolérée) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
+ * 6. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
  *    recherche d'un backup player sans pubs, remplacement des codecs HEVC si nécessaire
  *
  * @returns {void} Remplace window.fetch dans le scope du worker
@@ -54,9 +57,45 @@ function hookWorkerFetch() {
             return false;
         }
     };
+    const fetchVodPlaylist = function (playlistUrl, fetchArg, options) {
+        return new Promise(function (resolve, reject) {
+            const processAfter = async function (response) {
+                if (response.status === 200) {
+                    let m3u8Text = await response.text();
+                    if (playlistUrl.includes('cloudfront') && tnsVodsEnabled) {
+                        // TwitchNoSub trick: muted VOD segments are served under '-unmuted' names,
+                        // the original-audio versions exist as '-muted' — swap to unmute VODs
+                        m3u8Text = m3u8Text.replace(/-unmuted/g, '-muted');
+                    }
+                    if (tnsAdsEnabled) {
+                        m3u8Text = filterVodPlaylist(m3u8Text, playlistUrl);
+                    }
+                    resolve(new Response(m3u8Text));
+                } else {
+                    resolve(response);
+                }
+            };
+            const send = function () {
+                return realFetch(fetchArg, options)
+                    .then(function (response) {
+                        processAfter(response);
+                    })
+                    ['catch'](function (err) {
+                        reject(err);
+                    });
+            };
+            send();
+        });
+    };
     fetch = async function (url, options) {
         if (isBlockedAdUrl(url)) {
             return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (typeof url !== 'string') {
+            const nonStringUrl = getAdCheckUrl(url);
+            if (nonStringUrl && isVodMediaPlaylistUrl(nonStringUrl)) {
+                return fetchVodPlaylist(nonStringUrl, url, options);
+            }
         }
         if (typeof url === 'string') {
             if (AdSegmentCache.has(url)) {
@@ -103,7 +142,10 @@ function hookWorkerFetch() {
                     send();
                 });
             }
-            if (url.endsWith('m3u8')) {
+            if (isVodMediaPlaylistUrl(url)) {
+                return fetchVodPlaylist(url, url, options);
+            }
+            if (isM3u8Url(url)) {
                 return new Promise(function (resolve, reject) {
                     const processAfter = async function (response) {
                         if (response.status === 200) {
