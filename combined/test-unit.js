@@ -1137,7 +1137,16 @@ function testAdBlockedCounter() {
 
 async function testProcessM3U8AdBlockedFlag() {
     console.log('\n▶ processM3U8 (signal adBlocked)');
-    const funcs = ['parseAttributes', 'stripAdSegments', 'getStreamUrlForResolution', 'processM3U8']
+    const funcs = [
+        'parseAttributes',
+        'videoCodecFamily',
+        'absolutizePlaylistUris',
+        'requestPlayerReload',
+        'handlePlayerReloadResult',
+        'stripAdSegments',
+        'getStreamUrlForResolution',
+        'processM3U8'
+    ]
         .map((name) => extractFunction(SCRIPT_SRC, name))
         .join('\n');
     function makeSandbox(strippingEnabled) {
@@ -1145,6 +1154,8 @@ async function testProcessM3U8AdBlockedFlag() {
             let StreamInfosByUrl = {};
             let HasTriggeredPlayerReload = false;
             let SimulatedAdsDepth = 0;
+            let playerReloadRequestSeq = 0;
+            const pendingPlayerReloadRequests = new Map();
             const AdSignifier = 'stitched';
             let IsAdStrippingEnabled = ${strippingEnabled};
             let AllSegmentsAreAdSegments = false;
@@ -1275,7 +1286,7 @@ async function testProcessM3U8AdBlockedFlag() {
 }
 
 // ─── 11. Branchement réel worker → page du compteur UpdateAdBlockBanner ───
-function testWorkerAdBlockWiring() {
+async function testWorkerAdBlockWiring() {
     console.log('\n▶ hookWindowWorker (branchement compteur UpdateAdBlockBanner)');
     const helperSrc = extractFunction(SCRIPT_SRC, 'handleAdBlockBannerMessage');
     const hookSrc = extractFunction(SCRIPT_SRC, 'hookWindowWorker');
@@ -1285,6 +1296,8 @@ function testWorkerAdBlockWiring() {
     const sandboxCode = `
         const workerStringConflicts = ['twitch', 'isVariantA'];
         const workerStringReinsert = ['isVariantA', 'besuper/'];
+        const GQL_MAX_RETRIES = 3;
+        const GQL_BASE_DELAY = 1000;
         const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
         let saveCalls = 0;
         let refreshCalls = 0;
@@ -1301,13 +1314,19 @@ function testWorkerAdBlockWiring() {
         FakeBaseWorker.prototype.addEventListener = function (type, fn) {
             (this._listeners[type] = this._listeners[type] || []).push(fn);
         };
+        FakeBaseWorker.prototype.postMessage = function (msg) {
+            (this._posted = this._posted || []).push(msg);
+        };
+        let capturedBlob = null;
         const Blob = function (parts) { this.parts = parts; };
         const URL = function () { this.origin = 'https://www.twitch.tv'; };
-        URL.createObjectURL = () => 'blob:fake';
+        URL.createObjectURL = (blob) => { capturedBlob = blob; return 'blob:fake'; };
         const twitchWorkers = [];
         const seenVodIds = new Set();
         const updateAdblockBanner = () => {};
-        const doTwitchPlayerTask = () => {};
+        const playerTaskCalls = [];
+        let playerTaskResult = true;
+        const doTwitchPlayerTask = (...args) => { playerTaskCalls.push(args); return playerTaskResult; };
         let GQLDeviceID = null;
         let AuthorizationHeader = undefined;
         let ClientIntegrityHeader = null;
@@ -1316,6 +1335,12 @@ function testWorkerAdBlockWiring() {
         let tnsAdsEnabled = true;
         let tnsVodsEnabled = true;
         let tnsDiagEnabled = false;
+        let playerReloadRequestSeq = 0;
+        const pendingPlayerReloadRequests = new Map();
+        function videoCodecFamily() {}
+        function absolutizePlaylistUris() {}
+        ${extractFunction(SCRIPT_SRC, 'requestPlayerReload')}
+        ${extractFunction(SCRIPT_SRC, 'handlePlayerReloadResult')}
         function stripAdSegments() {}
         function getStreamUrlForResolution() {}
         function processM3U8() {}
@@ -1350,7 +1375,7 @@ function testWorkerAdBlockWiring() {
         ${hookSrc}
         hookWindowWorker();
         const w = new window.Worker('https://www.twitch.tv/worker.js');
-        return { w, stats, logs, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls };
+        return { w, stats, logs, getSaveCalls: () => saveCalls, getRefreshCalls: () => refreshCalls, playerTaskCalls, setPlayerTaskResult: (v) => { playerTaskResult = v; }, getBlobCode: () => (capturedBlob ? capturedBlob.parts[0] : '') };
     `;
     const env = new Function(sandboxCode)();
     const send = (data) => {
@@ -1393,6 +1418,87 @@ function testWorkerAdBlockWiring() {
     assert(
         env.logs[env.logs.length - 1] === 'diag:VodDiagSnapshot',
         'wiring : message VodDiagSnapshot relayé à handleVodDiagWorkerMessage'
+    );
+    send({ key: 'ReloadPlayer', kind: 'codec-swap' });
+    const reloadCall = env.playerTaskCalls[env.playerTaskCalls.length - 1];
+    assert(
+        reloadCall && reloadCall[0] === false && reloadCall[1] === true && reloadCall[2] === 'codec-swap',
+        'wiring : ReloadPlayer transmet le kind (codec-swap) à doTwitchPlayerTask'
+    );
+    env.setPlayerTaskResult(true);
+    send({ key: 'ReloadPlayer', kind: 'codec-swap', requestId: 'req-1' });
+    const ack1 = env.w._posted[env.w._posted.length - 1];
+    assert(
+        ack1 &&
+            ack1.key === 'PlayerReloadResult' &&
+            ack1.requestId === 'req-1' &&
+            ack1.reloaded === true,
+        'wiring : ReloadPlayer accepté → PlayerReloadResult reloaded:true au worker'
+    );
+    env.setPlayerTaskResult(false);
+    send({ key: 'ReloadPlayer', kind: 'codec-swap', requestId: 'req-2' });
+    const ack2 = env.w._posted[env.w._posted.length - 1];
+    assert(
+        ack2 &&
+            ack2.key === 'PlayerReloadResult' &&
+            ack2.requestId === 'req-2' &&
+            ack2.reloaded === false,
+        'wiring : ReloadPlayer refusé (player en pause) → PlayerReloadResult reloaded:false au worker'
+    );
+    const postedBeforeEarly = env.w._posted.length;
+    send({ key: 'ReloadPlayer', kind: 'early' });
+    assert(
+        env.w._posted.length === postedBeforeEarly,
+        'wiring : ReloadPlayer sans requestId (early) → pas de PlayerReloadResult'
+    );
+    assert(
+        SCRIPT_SRC.includes('const GQL_MAX_RETRIES = ${GQL_MAX_RETRIES}') &&
+            SCRIPT_SRC.includes('const GQL_BASE_DELAY = ${GQL_BASE_DELAY}'),
+        'wiring : blob Worker injecte les constantes GQL_MAX_RETRIES et GQL_BASE_DELAY'
+    );
+    assert(
+        SCRIPT_SRC.includes('${requestPlayerReload.toString()}') &&
+            SCRIPT_SRC.includes('${handlePlayerReloadResult.toString()}') &&
+            SCRIPT_SRC.includes("e.data.key == 'PlayerReloadResult'"),
+        'wiring : blob Worker injecte requestPlayerReload/handlePlayerReloadResult et traite PlayerReloadResult'
+    );
+
+    // Round-trip réel dans le blob Worker assemblé par hookWindowWorker
+    const blobCode = env.getBlobCode();
+    const blobPosted = [];
+    const fakeSelf = {
+        listeners: {},
+        addEventListener: (type, fn) => {
+            (fakeSelf.listeners[type] = fakeSelf.listeners[type] || []).push(fn);
+        }
+    };
+    const blobApi = new Function('self', 'postMessage', blobCode + '\nreturn { requestPlayerReload };')(
+        fakeSelf,
+        (msg) => blobPosted.push(msg)
+    );
+    const sendBlob = (data) => {
+        (fakeSelf.listeners.message || []).forEach((fn) => fn({ data }));
+    };
+    const refusedPromise = blobApi.requestPlayerReload('codec-swap', 200);
+    const refusedRequest = blobPosted[blobPosted.length - 1];
+    assert(
+        refusedRequest &&
+            refusedRequest.key === 'ReloadPlayer' &&
+            refusedRequest.kind === 'codec-swap' &&
+            typeof refusedRequest.requestId === 'string',
+        'blob Worker réel : requestPlayerReload poste ReloadPlayer { kind, requestId }'
+    );
+    sendBlob({ key: 'PlayerReloadResult', requestId: refusedRequest.requestId, reloaded: false });
+    assert(
+        (await refusedPromise) === false,
+        'blob Worker réel : PlayerReloadResult reloaded:false → promesse résolue false'
+    );
+    const acceptedPromise = blobApi.requestPlayerReload('codec-swap', 200);
+    const acceptedRequest = blobPosted[blobPosted.length - 1];
+    sendBlob({ key: 'PlayerReloadResult', requestId: acceptedRequest.requestId, reloaded: true });
+    assert(
+        (await acceptedPromise) === true,
+        'blob Worker réel : PlayerReloadResult reloaded:true → promesse résolue true'
     );
 }
 
@@ -2587,6 +2693,503 @@ async function testVodDiagMode() {
     );
 }
 
+// ─── 14. 2K/4K : codecs enhanced (HEVC/AV1), swap AVC et récupération erreur ───
+async function testEnhancedCodecHandling() {
+    console.log('\n▶ 2K/4K : codecs enhanced, swap AVC et récupération erreur');
+    const familyFn = new Function(extractFunction(SCRIPT_SRC, 'videoCodecFamily') + '\nreturn videoCodecFamily;')();
+    assert(familyFn('hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2') === 'hevc', 'videoCodecFamily : HEVC');
+    assert(familyFn('hvc1.1.6.L150.90') === 'hevc', 'videoCodecFamily : hvc → hevc');
+    assert(familyFn('av01.0.08M.08,mp4a.40.2') === 'av1', 'videoCodecFamily : AV1');
+    assert(familyFn('avc1.4D402A,mp4a.40.2') === 'avc', 'videoCodecFamily : AVC');
+    assert(familyFn('mp4a.40.2') === 'unknown', 'videoCodecFamily : audio seul → unknown');
+    assert(familyFn('mp4a.40.2,HEV1.1') === 'hevc', 'videoCodecFamily : audio en premier + majuscules → hevc');
+    assert(
+        familyFn('') === 'unknown' && familyFn(undefined) === 'unknown',
+        'videoCodecFamily : CODECS absent → unknown (pas d’exception)'
+    );
+
+    const select = new Function(
+        ['parseAttributes', 'videoCodecFamily', 'getStreamUrlForResolution']
+            .map((name) => extractFunction(SCRIPT_SRC, name))
+            .join('\n') + '\nreturn getStreamUrlForResolution;'
+    )();
+    const master = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="hev1.1.6.L150,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=60,VIDEO="chunked"',
+        'https://cdn.example/1440.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=2,CODECS="avc1.4D402A,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO="chunked"',
+        'https://cdn.example/1080.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60,VIDEO="720p60"',
+        'https://cdn.example/720.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4,RESOLUTION=640x360,FRAME-RATE=30',
+        'https://cdn.example/360.m3u8',
+        ''
+    ].join('\n');
+    assert(
+        select(master, { Resolution: '2560x1440', Codecs: 'hev1.1.6.L150', Video: 'chunked' }) ===
+            'https://cdn.example/1440.m3u8',
+        'getStreamUrlForResolution : même famille HEVC (1440p) choisie'
+    );
+    assert(
+        select(master, { Resolution: '2560x1440', Codecs: 'avc1.4D402A', Video: 'chunked' }) ===
+            'https://cdn.example/1080.m3u8',
+        'getStreamUrlForResolution : cible AVC → variant AVC (jamais HEVC)'
+    );
+    assert(
+        select(master, { Resolution: '2560x1440', Codecs: 'hev1.1.6.L150', Video: 'chunked-avc' }) ===
+            'https://cdn.example/1440.m3u8',
+        'getStreamUrlForResolution : nom de groupe VIDEO différent → pas de splice inter-codec'
+    );
+    assert(
+        select(master, { Resolution: '640x360', Codecs: 'avc1.4D401E' }) === 'https://cdn.example/720.m3u8',
+        'getStreamUrlForResolution : famille AVC connue préférée à un variant sans CODECS'
+    );
+    const unknownMaster =
+        '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\nhttps://cdn.example/u360.m3u8\n';
+    assert(
+        select(unknownMaster, { Resolution: '640x360', Codecs: 'avc1.4D401E' }) === 'https://cdn.example/u360.m3u8',
+        'getStreamUrlForResolution : variant sans CODECS accepté quand aucune famille connue'
+    );
+    assert(
+        select(master, { Resolution: '1920x1080', FrameRate: 30, Codecs: 'avc1.4D402A' }) ===
+            'https://cdn.example/1080.m3u8',
+        'getStreamUrlForResolution : résolution exacte prioritaire'
+    );
+    assert(select(master, {}) === null, 'getStreamUrlForResolution : Resolution absente → null');
+    const v2Master =
+        '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.4D402A,mp4a.40.2",RESOLUTION=1920x1080\nhttps://cdn.example/v1/playlist/opaque\n';
+    assert(
+        select(v2Master, { Resolution: '1920x1080', Codecs: 'avc1.4D402A' }) ===
+            'https://cdn.example/v1/playlist/opaque',
+        'getStreamUrlForResolution : URL v2 sans .m3u8 acceptée'
+    );
+    assert(
+        select('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="hev1.1",RESOLUTION=2560x1440\nhttps://cdn.example/h.m3u8\n', {
+            Resolution: '1280x720',
+            Codecs: 'avc1.4D4020'
+        }) === 'https://cdn.example/h.m3u8',
+        'getStreamUrlForResolution : repli si aucune famille AVC disponible (pas de null)'
+    );
+
+    const procFuncs = [
+        'parseAttributes',
+        'videoCodecFamily',
+        'absolutizePlaylistUris',
+        'requestPlayerReload',
+        'handlePlayerReloadResult',
+        'stripAdSegments',
+        'getStreamUrlForResolution',
+        'processM3U8'
+    ]
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    function makeProcEnv(reloadMode) {
+        const envState = { reloadMode: reloadMode || 'accept', timers: {}, timerSeq: 0 };
+        const code = `
+            let StreamInfosByUrl = {};
+            let HasTriggeredPlayerReload = false;
+            let SimulatedAdsDepth = 0;
+            let playerReloadRequestSeq = 0;
+            const pendingPlayerReloadRequests = new Map();
+            const AdSignifier = 'stitched';
+            let IsAdStrippingEnabled = true;
+            let AllSegmentsAreAdSegments = false;
+            let SkipPlayerReloadOnHevc = false;
+            let AlwaysReloadPlayerOnAd = false;
+            let V2API = false;
+            let PlayerReloadMinimalRequestsTime = 1500;
+            let PlayerReloadMinimalRequestsPlayerIndex = 0;
+            const BackupPlayerTypes = ['embed'];
+            const FallbackPlayerType = 'embed';
+            const AdSegmentCache = new Map();
+            const posted = [];
+            const logs = [];
+            const setTimeout = (fn, ms) => {
+                const id = ++__env.timerSeq;
+                __env.timers[id] = fn;
+                return id;
+            };
+            const clearTimeout = (id) => { delete __env.timers[id]; };
+            const postMessage = (msg) => {
+                posted.push(msg);
+                if (msg.key === 'ReloadPlayer' && msg.requestId) {
+                    const mode = __env.reloadMode;
+                    if (mode === 'accept' || mode === 'refuse') {
+                        Promise.resolve().then(() => handlePlayerReloadResult(msg.requestId, mode === 'accept'));
+                    }
+                }
+            };
+            const console = { log: (...a) => logs.push(a.join(' ')) };
+            const fetch = () => Promise.resolve({ blob: () => Promise.resolve() });
+            const realFetch = async () => ({ status: 404, text: async () => '' });
+            let getAccessTokenCalls = 0;
+            let getAccessToken = async () => { getAccessTokenCalls++; return { status: 404 }; };
+            ${procFuncs}
+            return {
+                processM3U8,
+                posted,
+                logs,
+                AdSegmentCache,
+                StreamInfosByUrl,
+                handlePlayerReloadResult,
+                getGetAccessTokenCalls: () => getAccessTokenCalls,
+                setReloadMode: (mode) => { __env.reloadMode = mode; },
+                fireTimers: () => {
+                    const ids = Object.keys(__env.timers);
+                    for (const id of ids) {
+                        const fn = __env.timers[id];
+                        delete __env.timers[id];
+                        if (fn) fn();
+                    }
+                }
+            };
+        `;
+        return new Function('__env', code)(envState);
+    }
+    function makeStreamInfo(url, codecs, modifiedM3u8) {
+        return {
+            ChannelName: 'chan',
+            IsShowingAd: false,
+            LastPlayerReload: 0,
+            LastCodecSwapAttempt: 0,
+            EncodingsM3U8: null,
+            ModifiedM3U8: modifiedM3u8,
+            IsUsingModifiedM3U8: false,
+            PendingCodecSwap: false,
+            UsherParams: '',
+            RequestedAds: new Set(),
+            Urls: {
+                [url]: { Resolution: '2560x1440', FrameRate: 60, Codecs: codecs, Url: url }
+            },
+            ResolutionList: [],
+            BackupEncodingsM3U8Cache: {},
+            ActiveBackupPlayerType: null,
+            IsMidroll: false,
+            IsStrippingAdSegments: false,
+            HasBlockedAdSegments: false,
+            NumStrippedAdSegments: 0
+        };
+    }
+    const hevcUrl = 'https://e1.playlist.ttvnw.net/v1/playlist/hevc.m3u8';
+    const adPlaylist =
+        '#EXTM3U\n#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad"\n#EXTINF:2.000,Amazon|1\nhttps://ads.example/ad.ts\n#EXTINF:2.000,live\nhttps://cdn.example/content.ts\n';
+    const noBackupFetch = async () => ({ status: 404, text: async () => '' });
+
+    const hevcEnv = makeProcEnv();
+    hevcEnv.StreamInfosByUrl[hevcUrl] = makeStreamInfo(
+        hevcUrl,
+        'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    await hevcEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    let swaps = hevcEnv.posted.filter((m) => m.key === 'ReloadPlayer');
+    assert(
+        swaps.length === 1 && swaps[0].kind === 'codec-swap',
+        'processM3U8 HEVC 2K : ReloadPlayer kind codec-swap'
+    );
+    assert(
+        hevcEnv.AdSegmentCache.has('https://ads.example/ad.ts') &&
+            hevcEnv.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 HEVC 2K : playlist HEVC strippée en entier (segments pubs + live en cache)'
+    );
+    assert(hevcEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === true, 'processM3U8 HEVC 2K : flag ModifiedM3U8 activé');
+    await hevcEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    swaps = hevcEnv.posted.filter((m) => m.key === 'ReloadPlayer');
+    assert(swaps.length === 1, 'processM3U8 HEVC 2K : pas de second reload codec (déjà sur ModifiedM3U8)');
+
+    const guardEnv = makeProcEnv();
+    guardEnv.StreamInfosByUrl[hevcUrl] = makeStreamInfo(
+        hevcUrl,
+        'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    guardEnv.StreamInfosByUrl[hevcUrl].LastPlayerReload = Date.now() - 1000;
+    await guardEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    assert(
+        guardEnv.posted.filter((m) => m.key === 'ReloadPlayer').length === 0,
+        'processM3U8 HEVC 2K : garde 8 s — pas de reload si un reload vient d’avoir lieu'
+    );
+
+    // Player en pause : la page refuse le reload → le worker ne blanke pas la playlist HEVC
+    const refuseEnv = makeProcEnv('refuse');
+    refuseEnv.StreamInfosByUrl[hevcUrl] = makeStreamInfo(
+        hevcUrl,
+        'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    await refuseEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    const refusedSwaps = refuseEnv.posted.filter((m) => m.key === 'ReloadPlayer');
+    assert(
+        refusedSwaps.length === 1 &&
+            refusedSwaps[0].kind === 'codec-swap' &&
+            typeof refusedSwaps[0].requestId === 'string' &&
+            refusedSwaps[0].requestId.length > 0,
+        'processM3U8 HEVC 2K : demande de reload codec-swap avec requestId (confirmation attendue)'
+    );
+    assert(
+        refuseEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === false &&
+            refuseEnv.StreamInfosByUrl[hevcUrl].PendingCodecSwap === false &&
+            refuseEnv.getGetAccessTokenCalls() === 0,
+        'processM3U8 HEVC 2K : refus page → IsUsingModifiedM3U8/PendingCodecSwap false, backup AVC non tenté'
+    );
+    assert(
+        refuseEnv.AdSegmentCache.has('https://ads.example/ad.ts') &&
+            !refuseEnv.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 HEVC 2K : refus page → pub strippée, contenu live non blanké (2K pas noir)'
+    );
+    assert(
+        refuseEnv.logs.some(
+            (l) => l.includes('Reload codec-swap non confirmé') && l.includes('backup AVC désactivé')
+        ),
+        'processM3U8 HEVC 2K : refus page → log explicite (backup AVC désactivé)'
+    );
+    await refuseEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    assert(
+        refuseEnv.posted.filter((m) => m.key === 'ReloadPlayer').length === 1,
+        'processM3U8 HEVC 2K : refus page → pas de nouvelle demande pendant 3 s'
+    );
+    refuseEnv.StreamInfosByUrl[hevcUrl].LastCodecSwapAttempt = Date.now() - 4000;
+    refuseEnv.setReloadMode('accept');
+    await refuseEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    assert(
+        refuseEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === true &&
+            refuseEnv.StreamInfosByUrl[hevcUrl].PendingCodecSwap === false &&
+            refuseEnv.AdSegmentCache.has('https://cdn.example/content.ts') &&
+            refuseEnv.posted.filter((m) => m.key === 'ReloadPlayer').length === 2,
+        'processM3U8 HEVC 2K : nouvelle tentative après 3 s → bascule AVC confirmée et playlist blankée'
+    );
+    let unknownResultOk = true;
+    try {
+        refuseEnv.handlePlayerReloadResult('inconnu', true);
+    } catch (err) {
+        unknownResultOk = false;
+    }
+    assert(unknownResultOk, 'handlePlayerReloadResult : requestId inconnu ignoré sans exception');
+
+    // Page sans réponse : timeout 1,5 s considéré comme refus → pas de blankage
+    const timeoutEnv = makeProcEnv('timeout');
+    timeoutEnv.StreamInfosByUrl[hevcUrl] = makeStreamInfo(
+        hevcUrl,
+        'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    const timeoutPromise = timeoutEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    timeoutEnv.fireTimers();
+    await timeoutPromise;
+    assert(
+        timeoutEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === false &&
+            !timeoutEnv.AdSegmentCache.has('https://cdn.example/content.ts') &&
+            timeoutEnv.logs.some((l) => l.includes('Reload codec-swap non confirmé')),
+        'processM3U8 HEVC 2K : page sans réponse (timeout) → pas de bascule, contenu non blanké'
+    );
+
+    // Attente de confirmation : PendingCodecSwap actif, mais bascule/blankage pas encore faits
+    const holdEnv = makeProcEnv('hold');
+    holdEnv.StreamInfosByUrl[hevcUrl] = makeStreamInfo(
+        hevcUrl,
+        'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    const holdPromise = holdEnv.processM3U8(hevcUrl, adPlaylist, noBackupFetch);
+    const holdRequest = holdEnv.posted.find((m) => m.key === 'ReloadPlayer');
+    assert(
+        holdEnv.StreamInfosByUrl[hevcUrl].PendingCodecSwap === true &&
+            holdEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === false &&
+            !holdEnv.AdSegmentCache.has('https://cdn.example/content.ts') &&
+            holdRequest &&
+            typeof holdRequest.requestId === 'string',
+        'processM3U8 HEVC 2K : PendingCodecSwap actif pendant l’attente (pas encore de bascule ni blankage)'
+    );
+    holdEnv.handlePlayerReloadResult(holdRequest.requestId, true);
+    await holdPromise;
+    assert(
+        holdEnv.StreamInfosByUrl[hevcUrl].PendingCodecSwap === false &&
+            holdEnv.StreamInfosByUrl[hevcUrl].IsUsingModifiedM3U8 === true &&
+            holdEnv.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 HEVC 2K : confirmation reçue → PendingCodecSwap libéré, bascule et blankage'
+    );
+
+    const av1Url = 'https://e1.playlist.ttvnw.net/v1/playlist/av1.m3u8';
+    const av1Env = makeProcEnv();
+    av1Env.StreamInfosByUrl[av1Url] = makeStreamInfo(
+        av1Url,
+        'av01.0.08M.08,mp4a.40.2',
+        '#EXTM3U modified'
+    );
+    await av1Env.processM3U8(av1Url, adPlaylist, noBackupFetch);
+    swaps = av1Env.posted.filter((m) => m.key === 'ReloadPlayer');
+    assert(
+        swaps.length === 1 && swaps[0].kind === 'codec-swap',
+        'processM3U8 AV1 2K : ReloadPlayer kind codec-swap (AV1 enhanced)'
+    );
+    assert(
+        av1Env.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 AV1 2K : playlist AV1 strippée en entier'
+    );
+
+    const av1OnlyEnv = makeProcEnv();
+    av1OnlyEnv.StreamInfosByUrl[av1Url] = makeStreamInfo(av1Url, 'av01.0.08M.08,mp4a.40.2', null);
+    await av1OnlyEnv.processM3U8(av1Url, adPlaylist, noBackupFetch);
+    assert(
+        av1OnlyEnv.posted.filter((m) => m.key === 'ReloadPlayer').length === 0 &&
+            av1OnlyEnv.AdSegmentCache.has('https://ads.example/ad.ts') &&
+            !av1OnlyEnv.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 AV1 sans cible AVC (enhanced-only) : aucun reload, contenu non blanké'
+    );
+    assert(
+        av1OnlyEnv.logs.some((l) => l.includes('Ads may leak due to missing resolution info')) === false,
+        'processM3U8 AV1 enhanced-only : pas de log « missing resolution »'
+    );
+    assert(
+        av1OnlyEnv.logs.some((l) => l.includes('Flux enhanced-only sans variante AVC — backup désactivé')),
+        'processM3U8 AV1 enhanced-only : backup AVC désactivé (pas de splice inter-codec)'
+    );
+
+    const noCodecUrl = 'https://e1.playlist.ttvnw.net/v1/playlist/nocodecs.m3u8';
+    const noCodecEnv = makeProcEnv();
+    noCodecEnv.StreamInfosByUrl[noCodecUrl] = makeStreamInfo(noCodecUrl, undefined, '#EXTM3U modified');
+    await noCodecEnv.processM3U8(noCodecUrl, adPlaylist, noBackupFetch);
+    assert(
+        noCodecEnv.posted.filter((m) => m.key === 'ReloadPlayer').length === 0 &&
+            !noCodecEnv.AdSegmentCache.has('https://cdn.example/content.ts'),
+        'processM3U8 CODECS absent : aucune exception, pas de reload, contenu non blanké'
+    );
+
+    // doTwitchPlayerTask : reload codec-swap refusé sur player en pause, error-recovery autorisé
+    const taskSrc = extractFunction(SCRIPT_SRC, 'doTwitchPlayerTask');
+    function makeTaskEnv(paused) {
+        const state = { setSrcCalls: 0, setSrcArg: null, playCalls: 0, workerMsgs: [] };
+        const code = `
+            const localStorageHookFailed = true;
+            const localStorage = { getItem: () => null, setItem: () => {} };
+            const playerBufferState = { lastFixTime: 0, numSame: 0, lastReloadAt: 0 };
+            const console = { log: () => {} };
+            const setTimeout = () => 1;
+            const postTwitchWorkerMessage = (k) => { __state.workerMsgs.push(k); };
+            const getPlayerAndState = () => ({
+                player: {
+                    isPaused: () => ${paused},
+                    core: { paused: ${paused} },
+                    pause() {},
+                    play() { __state.playCalls++; }
+                },
+                state: { setSrc: (arg) => { __state.setSrcCalls++; __state.setSrcArg = arg; } }
+            });
+            ${taskSrc}
+            return { doTwitchPlayerTask, playerBufferState, getState: () => __state };
+        `;
+        return new Function('__state', code)(state);
+    }
+    const pausedEnv = makeTaskEnv(true);
+    assert(
+        pausedEnv.doTwitchPlayerTask(false, true, 'codec-swap') === false &&
+            pausedEnv.getState().setSrcCalls === 0,
+        'doTwitchPlayerTask : reload codec-swap ignoré si player en pause (pas de faux démarrage)'
+    );
+    assert(
+        pausedEnv.playerBufferState.lastReloadAt === 0,
+        'doTwitchPlayerTask : reload ignoré → lastReloadAt inchangé'
+    );
+    const pausedRecovery = makeTaskEnv(true);
+    assert(
+        pausedRecovery.doTwitchPlayerTask(false, true, 'error-recovery') === true,
+        'doTwitchPlayerTask : error-recovery accepté même si player en pause'
+    );
+    const recState = pausedRecovery.getState();
+    assert(
+        recState.setSrcCalls === 1 &&
+            recState.setSrcArg &&
+            recState.setSrcArg.isNewMediaPlayerInstance === true &&
+            recState.setSrcArg.refreshAccessToken === true,
+        'doTwitchPlayerTask : error-recovery → hard reload + nouveau token'
+    );
+    assert(
+        pausedRecovery.playerBufferState.lastReloadAt > 0,
+        'doTwitchPlayerTask : error-recovery enregistre lastReloadAt'
+    );
+    assert(
+        recState.workerMsgs.includes('TriggeredPlayerReload') && recState.playCalls === 1,
+        'doTwitchPlayerTask : error-recovery relance play + signale le reload'
+    );
+    const playingEnv = makeTaskEnv(false);
+    assert(
+        playingEnv.doTwitchPlayerTask(false, true, 'codec-swap') === true &&
+            playingEnv.getState().setSrcCalls === 1 &&
+            playingEnv.getState().playCalls === 1 &&
+            playingEnv.getState().workerMsgs.includes('TriggeredPlayerReload') &&
+            playingEnv.playerBufferState.lastReloadAt > 0,
+        'doTwitchPlayerTask : reload codec-swap accepté si player actif (setSrc + play + TriggeredPlayerReload)'
+    );
+
+    // Récupération d'erreur player (#1000/#2000/#3000/#4000)
+    const errFuncs = ['findPlayerErrorCode', 'planPlayerErrorRecovery', 'checkPlayerErrorRecovery']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    function makeErrEnv(textContent) {
+        const state = { calls: [], logs: [] };
+        const code = `
+            const playerErrorState = { firstSeenAt: 0, logged: false, recoveries: [], gaveUpAt: 0 };
+            const playerBufferState = { lastReloadAt: 0 };
+            let isActivelyStrippingAds = true;
+            const document = {
+                querySelector: (sel) =>
+                    sel === '.video-player' ? { textContent: ${JSON.stringify(textContent)} } : null
+            };
+            const console = { log: (...a) => __state.logs.push(a.join(' ')) };
+            const doTwitchPlayerTask = (...args) => { __state.calls.push(args); return true; };
+            ${errFuncs}
+            return {
+                findPlayerErrorCode,
+                planPlayerErrorRecovery,
+                checkPlayerErrorRecovery,
+                playerErrorState,
+                playerBufferState,
+                getState: () => __state
+            };
+        `;
+        return new Function('__state', code)(state);
+    }
+    const frEnv = makeErrEnv('This video is either unavailable or not supported in this browser. (Erreur #4000)');
+    assert(frEnv.findPlayerErrorCode() === '4000', 'findPlayerErrorCode : erreur française #4000 détectée');
+    const enEnv = makeErrEnv('Error #2000');
+    assert(enEnv.findPlayerErrorCode() === '2000', 'findPlayerErrorCode : erreur anglaise #2000 détectée');
+    assert(enEnv.planPlayerErrorRecovery(null, 1, 5000, 1000, true) === null, 'planPlayerErrorRecovery : sans code → null');
+    assert(
+        enEnv.planPlayerErrorRecovery('2000', 100000, 1500, 5000, false) === null,
+        'planPlayerErrorRecovery : erreur visible < 2 s → null'
+    );
+    assert(
+        enEnv.planPlayerErrorRecovery('2000', 100000, 3000, Infinity, false) === null,
+        'planPlayerErrorRecovery : erreur sans rapport avec le script → null'
+    );
+    const nowBase = 1700000000000;
+    const plan1 = enEnv.planPlayerErrorRecovery('2000', nowBase + 100000, 3000, 5000, false);
+    assert(plan1 && plan1.reload === true, 'planPlayerErrorRecovery : erreur après reload → reload de récupération');
+    assert(
+        enEnv.planPlayerErrorRecovery('2000', nowBase + 101000, 3000, 5000, false) === null,
+        'planPlayerErrorRecovery : 15 s minimum entre deux tentatives'
+    );
+    const plan2 = enEnv.planPlayerErrorRecovery('2000', nowBase + 130000, 3000, 5000, false);
+    assert(plan2 && plan2.reload === true, 'planPlayerErrorRecovery : 2e tentative autorisée');
+    const plan3 = enEnv.planPlayerErrorRecovery('2000', nowBase + 160000, 3000, 5000, false);
+    assert(
+        plan3 && plan3.reload === false && plan3.log.includes('abandon'),
+        'planPlayerErrorRecovery : abandon après 2 reloads en 10 min'
+    );
+    const chkEnv = makeErrEnv('(Error #4000)');
+    chkEnv.playerBufferState.lastReloadAt = Date.now() - 5000;
+    chkEnv.playerErrorState.firstSeenAt = Date.now() - 3000;
+    chkEnv.checkPlayerErrorRecovery();
+    const chkCalls = chkEnv.getState().calls;
+    assert(
+        chkCalls.length === 1 &&
+            chkCalls[0][0] === false &&
+            chkCalls[0][1] === true &&
+            chkCalls[0][2] === 'error-recovery',
+        'checkPlayerErrorRecovery : overlay #4000 depuis 2 s → doTwitchPlayerTask error-recovery'
+    );
+}
+
 // ─── Lancement ───
 (async function main() {
     testStatsPanel();
@@ -2594,7 +3197,7 @@ async function testVodDiagMode() {
     testVodAdsXhrGuard();
     testVodAdsDom();
     testAdBlockedCounter();
-    testWorkerAdBlockWiring();
+    await testWorkerAdBlockWiring();
     testRemoveAdSlotMarkers();
     testHideTwitchAdOverlays();
     testVodPlaylistFiltering();
@@ -2602,6 +3205,7 @@ async function testVodDiagMode() {
     await testHookFetch();
     await testVodAdHooks();
     await testProcessM3U8AdBlockedFlag();
+    await testEnhancedCodecHandling();
     console.log('\n═════════════════════════════════════════════════════');
     console.log('Résultat : ' + passed + ' assertions OK, ' + failed + ' échec(s)');
     console.log('══════════════════════════════════════════════════════');

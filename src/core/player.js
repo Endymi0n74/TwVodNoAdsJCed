@@ -5,7 +5,8 @@
          PlayerBufferingPrerollCheckEnabled, PlayerBufferingPrerollCheckOffset,
          updateAdblockBanner, postTwitchWorkerMessage, playerBufferState,
          monitorPlayerBuffering, isActivelyStrippingAds, doTwitchPlayerTask,
-         playerForMonitoringBuffering, tnsDiagEnabled, reportDiagAdUi, isDiagAdElementVisible */
+         playerForMonitoringBuffering, tnsDiagEnabled, reportDiagAdUi, isDiagAdElementVisible,
+         playerErrorState */
 
 /**
  * Récupère l'instance du player Twitch et son état React en parcourant l'arbre React.
@@ -77,9 +78,10 @@ function getPlayerAndState() {
  *
  * @param {boolean} isPausePlay - Si true, fait pause puis play
  * @param {boolean} isReload - Si true, recharge le player (setSrc)
+ * @param {string} [reloadKind] - Type de reload ('codec-swap', 'early', 'error-recovery', …)
  * @returns {boolean} true si l'action a été effectuée, false sinon
  */
-function doTwitchPlayerTask(isPausePlay, isReload) {
+function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {
     const playerAndState = getPlayerAndState();
     if (!playerAndState) {
         console.log('Could not find react root');
@@ -95,7 +97,13 @@ function doTwitchPlayerTask(isPausePlay, isReload) {
         console.log('Could not find player state');
         return false;
     }
-    if (player.isPaused() || player.core?.paused) {
+    const wasPaused = player.isPaused() || player.core?.paused;
+    // Un player arrêté sur erreur (#4000…) est vu comme en pause : seul
+    // 'error-recovery' est autorisé à remplacer un player en pause.
+    if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {
+        if (isReload) {
+            console.log('Reload request (' + (reloadKind || 'no kind') + ') ignored — player is paused');
+        }
         return false;
     }
     playerBufferState.lastFixTime = Date.now();
@@ -124,7 +132,8 @@ function doTwitchPlayerTask(isPausePlay, isReload) {
                 localStorage.setItem(lsKeyQuality, JSON.stringify({ default: player.core.state.quality.group }));
             }
         } catch {}
-        console.log('Reloading Twitch player');
+        playerBufferState.lastReloadAt = Date.now();
+        console.log('Reloading Twitch player (hard' + (reloadKind ? ' — ' + reloadKind : '') + ')');
         playerState.setSrc({ isNewMediaPlayerInstance: true, refreshAccessToken: true });
         postTwitchWorkerMessage('TriggeredPlayerReload');
         player.play();
@@ -313,6 +322,110 @@ function hideTwitchAdOverlays() {
 }
 
 /**
+ * Détecte le code d'erreur player affiché par Twitch (overlay #1000/#2000/#3000/#4000).
+ *
+ * @returns {string|null} Code d'erreur ('4000', …) ou null
+ */
+function findPlayerErrorCode() {
+    const root = document.querySelector('[data-a-target="video-player"]') || document.querySelector('.video-player');
+    const match = root ? /(?:Error|Erreur|Fehler)\s*#([1-4]000)\b/i.exec(root.textContent || '') : null;
+    return match ? match[1] : null;
+}
+
+/**
+ * Décide si l'overlay d'erreur player doit déclencher un reload de récupération.
+ *
+ * Seulement si l'erreur est visible depuis au moins 2 s et qu'un reload du script
+ * vient d'avoir lieu (60 s) ou qu'une pub est en cours. Limites : 15 s entre deux
+ * tentatives, 2 tentatives par 10 minutes, puis abandon temporaire.
+ *
+ * @param {string|null} code - Code d'erreur détecté
+ * @param {number} now - Timestamp courant (ms)
+ * @param {number} errorVisibleMs - Durée d'affichage de l'erreur (ms)
+ * @param {number} sinceVaftReloadMs - Temps depuis le dernier reload du script (ms)
+ * @param {boolean} inAdBreak - true si une pub est en cours de blocage
+ * @returns {{reload: boolean, log: string}|null} Plan d'action ou null
+ */
+function planPlayerErrorRecovery(code, now, errorVisibleMs, sinceVaftReloadMs, inAdBreak) {
+    if (!code) return null;
+    if (!(sinceVaftReloadMs <= 60000) && !inAdBreak) return null;
+    if (errorVisibleMs < 2000) return null;
+    const recoveries = playerErrorState.recoveries;
+    while (recoveries.length > 0 && now - recoveries[0] > 600000) {
+        recoveries.shift();
+    }
+    if (recoveries.length > 0 && now - recoveries[recoveries.length - 1] < 15000) return null;
+    if (recoveries.length >= 2) {
+        if (now - playerErrorState.gaveUpAt < 600000) return null;
+        playerErrorState.gaveUpAt = now;
+        return {
+            reload: false,
+            log:
+                'Player error #' +
+                code +
+                ' toujours présent après 2 reloads de récupération en 10 min — abandon temporaire (F5 pour recharger la page)'
+        };
+    }
+    recoveries.push(now);
+    return {
+        reload: true,
+        log:
+            'Player error #' +
+            code +
+            ' après un reload du script ou pendant une pub — remplacement du player (' +
+            recoveries.length +
+            '/2 en 10 min)'
+    };
+}
+
+/**
+ * Surveille l'overlay d'erreur Twitch et remplace le player si l'erreur suit un
+ * reload du script (ex. swap HEVC→AVC en 2K/4K) ou survient pendant une pub.
+ *
+ * @returns {void}
+ */
+function checkPlayerErrorRecovery() {
+    try {
+        if (!document.querySelector) return;
+        const code = findPlayerErrorCode();
+        if (!code) {
+            playerErrorState.firstSeenAt = 0;
+            playerErrorState.logged = false;
+            return;
+        }
+        const now = Date.now();
+        if (!playerErrorState.firstSeenAt) playerErrorState.firstSeenAt = now;
+        const sinceReloadMs = playerBufferState.lastReloadAt ? now - playerBufferState.lastReloadAt : Infinity;
+        if (!playerErrorState.logged) {
+            playerErrorState.logged = true;
+            console.log(
+                'Player error #' +
+                    code +
+                    ' affiché — dernier reload du script : ' +
+                    (playerBufferState.lastReloadAt ? (sinceReloadMs / 1000).toFixed(1) + 's' : 'aucun') +
+                    ', pub en cours : ' +
+                    (isActivelyStrippingAds ? 'oui' : 'non')
+            );
+        }
+        const plan = planPlayerErrorRecovery(
+            code,
+            now,
+            now - playerErrorState.firstSeenAt,
+            sinceReloadMs,
+            !!isActivelyStrippingAds
+        );
+        if (plan) {
+            console.log(plan.log);
+            if (plan.reload) {
+                doTwitchPlayerTask(false, true, 'error-recovery');
+            }
+        }
+    } catch (err) {
+        return;
+    }
+}
+
+/**
  * Boucle de surveillance du buffering du player.
  *
  * Détecte quand le player est coincé (position et buffer qui n'évoluent plus)
@@ -326,6 +439,7 @@ function monitorPlayerBuffering() {
         return;
     }
     hideTwitchAdOverlays();
+    checkPlayerErrorRecovery();
     if (playerForMonitoringBuffering) {
         try {
             const player = playerForMonitoringBuffering.player;

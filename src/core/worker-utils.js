@@ -216,6 +216,14 @@ function hookWindowWorker() {
             }
             const newBlobStr = `
                 const pendingFetchRequests = new Map();
+                const GQL_MAX_RETRIES = ${GQL_MAX_RETRIES};
+                const GQL_BASE_DELAY = ${GQL_BASE_DELAY};
+                let playerReloadRequestSeq = 0;
+                const pendingPlayerReloadRequests = new Map();
+                ${videoCodecFamily.toString()}
+                ${absolutizePlaylistUris.toString()}
+                ${requestPlayerReload.toString()}
+                ${handlePlayerReloadResult.toString()}
                 ${stripAdSegments.toString()}
                 ${getStreamUrlForResolution.toString()}
                 ${processM3U8.toString()}
@@ -291,6 +299,8 @@ function hookWindowWorker() {
                         }
                     } else if (e.data.key == 'TriggeredPlayerReload') {
                         HasTriggeredPlayerReload = true;
+                    } else if (e.data.key == 'PlayerReloadResult') {
+                        handlePlayerReloadResult(e.data.requestId, e.data.reloaded === true);
                     } else if (e.data.key == 'UpdateFeatureFlags') {
                         if (e.data.value && typeof e.data.value.adsEnabled === 'boolean') { tnsAdsEnabled = e.data.value.adsEnabled; }
                         if (e.data.value && typeof e.data.value.vodsEnabled === 'boolean') { tnsVodsEnabled = e.data.value.vodsEnabled; }
@@ -351,7 +361,21 @@ function hookWindowWorker() {
                 } else if (e.data.key == 'PauseResumePlayer') {
                     doTwitchPlayerTask(true, false);
                 } else if (e.data.key == 'ReloadPlayer') {
-                    doTwitchPlayerTask(false, true);
+                    let reloaded = false;
+                    try {
+                        reloaded = doTwitchPlayerTask(false, true, e.data.kind) === true;
+                    } catch (reloadErr) {
+                        console.log(
+                            'Player reload failed: ' + (reloadErr && reloadErr.message ? reloadErr.message : reloadErr)
+                        );
+                    }
+                    if (e.data.requestId) {
+                        this.postMessage({
+                            key: 'PlayerReloadResult',
+                            requestId: e.data.requestId,
+                            reloaded: reloaded
+                        });
+                    }
                 } else if (
                     e.data.key == 'VodDiagPlaylist' ||
                     e.data.key == 'VodDiagAdRequest' ||

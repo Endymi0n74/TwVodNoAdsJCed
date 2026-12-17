@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwVodNoAdsJCed
 // @namespace    https://github.com/Endymi0n74/TwVodNoAdsJCed
-// @version      1.1.13
+// @version      1.1.14
 // @description  Block Twitch ads + watch sub-only VODs (with unmute)
 // @updateURL    https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
 // @downloadURL  https://raw.githubusercontent.com/Endymi0n74/TwVodNoAdsJCed/master/combined/twitch-combined.user.js
@@ -95,7 +95,19 @@ const playerBufferState = {
     bufferDuration: 0,
     numSame: 0,
     lastFixTime: 0,
+    lastReloadAt: 0,
     isLive: true
+};
+
+/**
+ * État de la récupération d'erreur player (overlay #1000/#2000/#3000/#4000).
+ * @type {{firstSeenAt: number, logged: boolean, recoveries: Array<number>, gaveUpAt: number}}
+ */
+const playerErrorState = {
+    firstSeenAt: 0,
+    logged: false,
+    recoveries: [],
+    gaveUpAt: 0
 };
 
 
@@ -644,7 +656,7 @@ function getAccessToken(channelName, playerType) {
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
          SimulatedAdsDepth, URL, Request, XMLHttpRequest, importScripts, isVodAdHost,
          isTwitchAdProxyUrl, removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist,
-         tnsDiagEnabled, recordVodDiagPlaylist, lastVodDiagAdKey, lastVodDiagAdAt */
+         tnsDiagEnabled, recordVodDiagPlaylist, lastVodDiagAdKey, lastVodDiagAdAt, videoCodecFamily */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -667,15 +679,46 @@ function getAccessToken(channelName, playerType) {
  *    si tnsAdsEnabled, filterVodPlaylist() (marqueurs pubs retirés, segments pubs neutralisés) ;
  *    jamais processM3U8 (pas de reload/backup live). Si tnsDiagEnabled, la playlist
  *    brute et la playlist servie sont capturées (recordVodDiagPlaylist)
- * 5. .m3u8 (autres, query string tolérée) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
+ * 5. .m3u8 (autres, query string tolérée ; hors master /channel/hls/) → si tnsAdsEnabled,
+ *    processM3U8() (stripping pubs) ; sinon passthrough
  * 6. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
- *    recherche d'un backup player sans pubs, remplacement des codecs HEVC si nécessaire
+ *    recherche d'un backup player sans pubs, remplacement des codecs HEVC/AV1 (2K/4K) si nécessaire
+ *
+ * Un traitement qui échoue sert la réponse d'origine (non modifiée) au player au lieu
+ * de laisser la promesse du fetch en suspens (le stream ne démarrerait pas).
  *
  * @returns {void} Remplace window.fetch dans le scope du worker
  */
 function hookWorkerFetch() {
     console.log('hookWorkerFetch (vaft)');
     const realFetch = fetch;
+    // En cas d'erreur de traitement d'un playlist, sert la réponse d'origine (clone)
+    // au lieu de laisser la promesse du fetch en suspens (le player resterait bloqué).
+    let playlistProcessingFailures = 0;
+    const servePlaylistUnmodified = function (err, response, resolve, reject) {
+        if (err && err.name === 'AbortError') {
+            reject(err);
+            return;
+        }
+        playlistProcessingFailures++;
+        if (playlistProcessingFailures === 1 || playlistProcessingFailures % 30 === 0) {
+            console.log(
+                'Playlist processing failed, served it unmodified: ' +
+                    (err && err.message ? err.message : err) +
+                    ' | ' +
+                    playlistProcessingFailures
+            );
+        }
+        resolve(response);
+    };
+    // Remplace OU ajoute un attribut d'une ligne #EXT-X-STREAM-INF (ex. AUDIO, VIDEO, SUBTITLES).
+    const replaceOrAppendStreamInfAttr = function (line, key, value) {
+        if (typeof value !== 'string' || !value) return line;
+        const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const next = key + '="' + escaped + '"';
+        const pattern = new RegExp('(^|,)' + key + '=("[^"]*"|[^,]*)');
+        return pattern.test(line) ? line.replace(pattern, '$1' + next) : line + ',' + next;
+    };
     // Pubs CSAI (VOD et live) demandées depuis le worker : edge.ads.twitch.tv,
     // amazon-adsystem.com, Tungsten, scripts proxy /r/ts/. Accepte string, URL ou Request.
     const getAdCheckUrl = function (url) {
@@ -738,13 +781,17 @@ function hookWorkerFetch() {
                 }
             };
             const send = function () {
-                return realFetch(fetchArg, options)
-                    .then(function (response) {
-                        processAfter(response);
-                    })
-                    ['catch'](function (err) {
+                return realFetch(fetchArg, options).then(
+                    function (response) {
+                        const fallbackResponse = response.clone();
+                        return processAfter(response)['catch'](function (err) {
+                            servePlaylistUnmodified(err, fallbackResponse, resolve, reject);
+                        });
+                    },
+                    function (err) {
                         reject(err);
-                    });
+                    }
+                );
             };
             send();
         });
@@ -793,13 +840,17 @@ function hookWorkerFetch() {
                         }
                     };
                     const send = function () {
-                        return realFetch(url, options)
-                            .then(function (response) {
-                                processAfter(response);
-                            })
-                            ['catch'](function (err) {
+                        return realFetch(url, options).then(
+                            function (response) {
+                                const fallbackResponse = response.clone();
+                                return processAfter(response)['catch'](function (err) {
+                                    servePlaylistUnmodified(err, fallbackResponse, resolve, reject);
+                                });
+                            },
+                            function (err) {
                                 reject(err);
-                            });
+                            }
+                        );
                     };
                     send();
                 });
@@ -807,7 +858,10 @@ function hookWorkerFetch() {
             if (isVodMediaPlaylistUrl(url)) {
                 return fetchVodPlaylist(url, url, options);
             }
-            if (isM3u8Url(url)) {
+            // Le master live (/channel/hls/...m3u8?...) finit par .m3u8 : ne pas le
+            // passer à processM3U8 (playlist média), sinon la branche master ci-dessous
+            // n'est jamais atteinte et le swap HEVC/AV1 (2K/4K) n'est jamais construit.
+            if (isM3u8Url(url) && !url.includes('/channel/hls/')) {
                 return new Promise(function (resolve, reject) {
                     const processAfter = async function (response) {
                         if (response.status === 200) {
@@ -834,13 +888,17 @@ function hookWorkerFetch() {
                         }
                     };
                     const send = function () {
-                        return realFetch(url, options)
-                            .then(function (response) {
-                                processAfter(response);
-                            })
-                            ['catch'](function (err) {
+                        return realFetch(url, options).then(
+                            function (response) {
+                                const fallbackResponse = response.clone();
+                                return processAfter(response)['catch'](function (err) {
+                                    servePlaylistUnmodified(err, fallbackResponse, resolve, reject);
+                                });
+                            },
+                            function (err) {
                                 reject(err);
-                            });
+                            }
+                        );
                     };
                     send();
                 });
@@ -863,26 +921,42 @@ function hookWorkerFetch() {
                             const encodingsM3u8 = await response.text();
                             const serverTime = getServerTimeFromM3u8(encodingsM3u8);
                             let streamInfo = StreamInfos[channelName];
-                            const cachedEncodingUrl =
-                                streamInfo != null && streamInfo.EncodingsM3U8 != null
-                                    ? streamInfo.EncodingsM3U8.match(/^https:.*\.m3u8$/m)
-                                    : null;
-                            if (
-                                streamInfo != null &&
-                                streamInfo.EncodingsM3U8 != null &&
-                                (!cachedEncodingUrl || (await realFetch(cachedEncodingUrl[0])).status !== 200)
-                            ) {
-                                // The cached encodings are dead (the stream probably restarted)
-                                streamInfo = null;
+                            if (streamInfo != null && streamInfo.EncodingsM3U8 != null) {
+                                let cachedEncodingsAlive = false;
+                                try {
+                                    const cachedEncodingUrl = streamInfo.EncodingsM3U8.match(
+                                        /^https?:\/\/\S+\.m3u8(?:\?\S*)?$/m
+                                    );
+                                    if (cachedEncodingUrl) {
+                                        const probeResponse = await realFetch(cachedEncodingUrl[0]);
+                                        cachedEncodingsAlive = probeResponse.status === 200;
+                                        try {
+                                            if (probeResponse.body && probeResponse.body.cancel) {
+                                                probeResponse.body.cancel();
+                                            }
+                                        } catch (cancelErr) {}
+                                    }
+                                } catch (probeErr) {
+                                    cachedEncodingsAlive = false;
+                                }
+                                if (!cachedEncodingsAlive) {
+                                    // The cached encodings are dead (the stream probably restarted)
+                                    streamInfo = null;
+                                }
                             }
                             if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
+                                // Un reload déclenché sur l'ancien flux ne doit pas bloquer
+                                // le swap codec du nouveau flux (garde 8 s de processM3U8).
+                                HasTriggeredPlayerReload = false;
                                 StreamInfos[channelName] = streamInfo = {
                                     ChannelName: channelName,
                                     IsShowingAd: false,
                                     LastPlayerReload: 0,
+                                    LastCodecSwapAttempt: 0,
                                     EncodingsM3U8: encodingsM3u8,
                                     ModifiedM3U8: null,
                                     IsUsingModifiedM3U8: false,
+                                    PendingCodecSwap: false,
                                     UsherParams: new URL(url).search,
                                     RequestedAds: new Set(),
                                     Urls: [], // xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
@@ -896,66 +970,80 @@ function hookWorkerFetch() {
                                 };
                                 const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
                                 for (let i = 0; i < lines.length - 1; i++) {
-                                    if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
+                                    const nextLine = lines[i + 1] ? lines[i + 1].trim() : '';
+                                    if (
+                                        lines[i].startsWith('#EXT-X-STREAM-INF') &&
+                                        nextLine &&
+                                        !nextLine.startsWith('#') &&
+                                        (nextLine.includes('.m3u8') || nextLine.includes('://'))
+                                    ) {
                                         const attributes = parseAttributes(lines[i]);
                                         const resolution = attributes['RESOLUTION'];
                                         if (resolution) {
                                             const resolutionInfo = {
                                                 Resolution: resolution,
                                                 FrameRate: attributes['FRAME-RATE'],
-                                                Codecs: attributes['CODECS'],
-                                                Url: lines[i + 1]
+                                                Codecs: attributes['CODECS'] || '',
+                                                Audio: attributes['AUDIO'] || '',
+                                                Video: attributes['VIDEO'] || '',
+                                                Subtitles: attributes['SUBTITLES'] || '',
+                                                Url: nextLine
                                             };
-                                            streamInfo.Urls[lines[i + 1]] = resolutionInfo;
+                                            streamInfo.Urls[nextLine] = resolutionInfo;
                                             streamInfo.ResolutionList.push(resolutionInfo);
                                         }
-                                        StreamInfosByUrl[lines[i + 1]] = streamInfo;
+                                        StreamInfosByUrl[nextLine] = streamInfo;
                                     }
                                 }
-                                const nonHevcResolutionList = streamInfo.ResolutionList.filter(
-                                    (element) => element.Codecs.startsWith('avc') || element.Codecs.startsWith('av0')
+                                // Cibles du swap : AVC uniquement. AV1 (av0*) est un codec
+                                // « enhanced » qui peut aussi rester noir comme HEVC.
+                                const decodableResolutionList = streamInfo.ResolutionList.filter(
+                                    (element) => videoCodecFamily(element.Codecs) === 'avc'
                                 );
+                                const hasEnhancedVariant = streamInfo.ResolutionList.some((element) => {
+                                    const family = videoCodecFamily(element.Codecs);
+                                    return family === 'hevc' || family === 'av1';
+                                });
                                 if (
                                     AlwaysReloadPlayerOnAd ||
-                                    (nonHevcResolutionList.length > 0 &&
-                                        streamInfo.ResolutionList.some(
-                                            (element) =>
-                                                element.Codecs.startsWith('hev') || element.Codecs.startsWith('hvc')
-                                        ) &&
+                                    (decodableResolutionList.length > 0 &&
+                                        hasEnhancedVariant &&
                                         !SkipPlayerReloadOnHevc)
                                 ) {
-                                    if (nonHevcResolutionList.length > 0) {
+                                    if (decodableResolutionList.length > 0) {
                                         for (let i = 0; i < lines.length - 1; i++) {
                                             if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
                                                 const resSettings = parseAttributes(
                                                     lines[i].substring(lines[i].indexOf(':') + 1)
                                                 );
                                                 const codecsKey = 'CODECS';
-                                                if (
-                                                    resSettings[codecsKey].startsWith('hev') ||
-                                                    resSettings[codecsKey].startsWith('hvc')
-                                                ) {
+                                                const lineFamily = videoCodecFamily(resSettings[codecsKey]);
+                                                if (lineFamily === 'hevc' || lineFamily === 'av1') {
                                                     const oldResolution = resSettings['RESOLUTION'];
+                                                    if (typeof oldResolution !== 'string') continue;
                                                     const [targetWidth, targetHeight] = oldResolution
                                                         .split('x')
                                                         .map(Number);
-                                                    const newResolutionInfo = nonHevcResolutionList.sort((a, b) => {
-                                                        // TODO: Take into account 'Frame-Rate' when sorting (i.e. 1080p60 vs 1080p30)
-                                                        const [streamWidthA, streamHeightA] =
-                                                            a.Resolution.split('x').map(Number);
-                                                        const [streamWidthB, streamHeightB] =
-                                                            b.Resolution.split('x').map(Number);
-                                                        return (
-                                                            Math.abs(
-                                                                streamWidthA * streamHeightA -
-                                                                    targetWidth * targetHeight
-                                                            ) -
-                                                            Math.abs(
-                                                                streamWidthB * streamHeightB -
-                                                                    targetWidth * targetHeight
-                                                            )
-                                                        );
-                                                    })[0];
+                                                    if (
+                                                        !Number.isFinite(targetWidth) ||
+                                                        !Number.isFinite(targetHeight)
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                    const targetArea = targetWidth * targetHeight;
+                                                    let newResolutionInfo = null;
+                                                    let closestDiff = Infinity;
+                                                    for (let j = 0; j < decodableResolutionList.length; j++) {
+                                                        const candidate = decodableResolutionList[j];
+                                                        const [streamWidth, streamHeight] =
+                                                            candidate.Resolution.split('x').map(Number);
+                                                        const diff = Math.abs(streamWidth * streamHeight - targetArea);
+                                                        if (diff < closestDiff) {
+                                                            closestDiff = diff;
+                                                            newResolutionInfo = candidate;
+                                                        }
+                                                    }
+                                                    if (!newResolutionInfo) continue;
                                                     console.log(
                                                         'ModifiedM3U8 swap ' +
                                                             resSettings[codecsKey] +
@@ -970,21 +1058,35 @@ function hookWorkerFetch() {
                                                         /CODECS="[^"]+"/,
                                                         `CODECS="${newResolutionInfo.Codecs}"`
                                                     );
+                                                    lines[i] = replaceOrAppendStreamInfAttr(
+                                                        lines[i],
+                                                        'AUDIO',
+                                                        newResolutionInfo.Audio
+                                                    );
+                                                    lines[i] = replaceOrAppendStreamInfAttr(
+                                                        lines[i],
+                                                        'VIDEO',
+                                                        newResolutionInfo.Video
+                                                    );
+                                                    lines[i] = replaceOrAppendStreamInfAttr(
+                                                        lines[i],
+                                                        'SUBTITLES',
+                                                        newResolutionInfo.Subtitles
+                                                    );
                                                     lines[i + 1] = newResolutionInfo.Url + ' '.repeat(i + 1); // The stream doesn't load unless each url line is unique
                                                 }
                                             }
                                         }
                                     }
-                                    if (nonHevcResolutionList.length > 0 || AlwaysReloadPlayerOnAd) {
+                                    if (decodableResolutionList.length > 0 || AlwaysReloadPlayerOnAd) {
                                         streamInfo.ModifiedM3U8 = lines.join('\n');
                                     }
                                 }
                             }
-                            streamInfo.LastPlayerReload = Date.now();
                             resolve(
                                 new Response(
                                     replaceServerTimeInM3u8(
-                                        streamInfo.IsUsingModifiedM3U8
+                                        streamInfo.IsUsingModifiedM3U8 || streamInfo.PendingCodecSwap
                                             ? streamInfo.ModifiedM3U8
                                             : streamInfo.EncodingsM3U8,
                                         serverTime
@@ -996,13 +1098,17 @@ function hookWorkerFetch() {
                         }
                     };
                     const send = function () {
-                        return realFetch(url, options)
-                            .then(function (response) {
-                                processAfter(response);
-                            })
-                            ['catch'](function (err) {
+                        return realFetch(url, options).then(
+                            function (response) {
+                                const fallbackResponse = response.clone();
+                                return processAfter(response)['catch'](function (err) {
+                                    servePlaylistUnmodified(err, fallbackResponse, resolve, reject);
+                                });
+                            },
+                            function (err) {
                                 reject(err);
-                            });
+                            }
+                        );
                     };
                     send();
                 });
@@ -1284,6 +1390,14 @@ function hookWindowWorker() {
             }
             const newBlobStr = `
                 const pendingFetchRequests = new Map();
+                const GQL_MAX_RETRIES = ${GQL_MAX_RETRIES};
+                const GQL_BASE_DELAY = ${GQL_BASE_DELAY};
+                let playerReloadRequestSeq = 0;
+                const pendingPlayerReloadRequests = new Map();
+                ${videoCodecFamily.toString()}
+                ${absolutizePlaylistUris.toString()}
+                ${requestPlayerReload.toString()}
+                ${handlePlayerReloadResult.toString()}
                 ${stripAdSegments.toString()}
                 ${getStreamUrlForResolution.toString()}
                 ${processM3U8.toString()}
@@ -1359,6 +1473,8 @@ function hookWindowWorker() {
                         }
                     } else if (e.data.key == 'TriggeredPlayerReload') {
                         HasTriggeredPlayerReload = true;
+                    } else if (e.data.key == 'PlayerReloadResult') {
+                        handlePlayerReloadResult(e.data.requestId, e.data.reloaded === true);
                     } else if (e.data.key == 'UpdateFeatureFlags') {
                         if (e.data.value && typeof e.data.value.adsEnabled === 'boolean') { tnsAdsEnabled = e.data.value.adsEnabled; }
                         if (e.data.value && typeof e.data.value.vodsEnabled === 'boolean') { tnsVodsEnabled = e.data.value.vodsEnabled; }
@@ -1419,7 +1535,21 @@ function hookWindowWorker() {
                 } else if (e.data.key == 'PauseResumePlayer') {
                     doTwitchPlayerTask(true, false);
                 } else if (e.data.key == 'ReloadPlayer') {
-                    doTwitchPlayerTask(false, true);
+                    let reloaded = false;
+                    try {
+                        reloaded = doTwitchPlayerTask(false, true, e.data.kind) === true;
+                    } catch (reloadErr) {
+                        console.log(
+                            'Player reload failed: ' + (reloadErr && reloadErr.message ? reloadErr.message : reloadErr)
+                        );
+                    }
+                    if (e.data.requestId) {
+                        this.postMessage({
+                            key: 'PlayerReloadResult',
+                            requestId: e.data.requestId,
+                            reloaded: reloaded
+                        });
+                    }
                 } else if (
                     e.data.key == 'VodDiagPlaylist' ||
                     e.data.key == 'VodDiagAdRequest' ||
@@ -1529,6 +1659,79 @@ function stripAdSegments(textStr, stripAllSegments, streamInfo) {
         }
     });
     return lines.join('\n');
+}
+
+/**
+ * Retourne la famille du codec vidéo d'un attribut CODECS de playlist m3u8.
+ *
+ * Analyse chaque entrée séparée par une virgule (le codec vidéo n'est pas
+ * toujours en premier) et retourne `unknown` si CODECS est absent ou inconnu,
+ * sans jamais lever d'exception.
+ *
+ * @param {string} codecs - Attribut CODECS (ex. `hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2`)
+ * @returns {'avc'|'hevc'|'av1'|'unknown'} Famille du codec vidéo
+ */
+function videoCodecFamily(codecs) {
+    if (!codecs) return 'unknown';
+    const parts = String(codecs).toLowerCase().split(',');
+    for (let i = 0; i < parts.length; i++) {
+        const c = parts[i].trim();
+        if (c.startsWith('avc')) return 'avc';
+        if (c.startsWith('hev') || c.startsWith('hvc')) return 'hevc';
+        if (c.startsWith('av0')) return 'av1';
+    }
+    return 'unknown';
+}
+
+/**
+ * Résout les URIs relatives d'un playlist (segments et attributs `URI="..."`)
+ * par rapport à l'URL de base du playlist.
+ *
+ * Utilisé quand un playlist média de secours est servi à la place du playlist
+ * principal : ses URIs relatives doivent être résolues contre son propre hôte,
+ * pas contre l'URL demandée par le player.
+ *
+ * @param {string} textStr - Contenu du playlist
+ * @param {string} baseUrl - URL de base (URL du playlist de secours)
+ * @returns {string} Playlist avec URIs absolues (inchangé si déjà absolues)
+ */
+function absolutizePlaylistUris(textStr, baseUrl) {
+    if (typeof textStr !== 'string' || !textStr || typeof baseUrl !== 'string' || !baseUrl) return textStr;
+    const hasScheme = /^[a-z][a-z0-9+.-]*:/i;
+    const resolve = (uri) => {
+        if (!uri || hasScheme.test(uri)) return uri;
+        try {
+            return new URL(uri, baseUrl).href;
+        } catch (err) {
+            return uri;
+        }
+    };
+    let rewritten = 0;
+    const lines = textStr.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        if (line.charCodeAt(0) === 35) {
+            if (line.indexOf('URI="') === -1) continue;
+            const next = line.replace(/URI="([^"]*)"/, (m, uri) => {
+                const abs = resolve(uri);
+                return abs === uri ? m : 'URI="' + abs + '"';
+            });
+            if (next !== line) {
+                lines[i] = next;
+                rewritten++;
+            }
+            continue;
+        }
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const abs = resolve(trimmed);
+        if (abs !== trimmed) {
+            lines[i] = abs;
+            rewritten++;
+        }
+    }
+    return rewritten === 0 ? textStr : lines.join('\n');
 }
 
 /**
@@ -1939,43 +2142,143 @@ function recordVodDiagPlaylist(playlistUrl, rawText, servedText) {
 /**
  * Trouve l'URL du stream pour une résolution donnée dans un playlist d'encodages.
  *
+ * Privilégie un variant de la même famille de codec (un variant HEVC/AV1 servi
+ * à un player AVC provoque l'erreur #4000), puis le groupe VIDEO identique
+ * (`chunked` = Source), puis la résolution la plus proche. Un variant sans
+ * CODECS reste préféré à un variant d'une famille connue différente.
+ * Accepte les URLs de variants v2 sans `.m3u8` (URLs CDN absolues).
+ *
  * @param {string} encodingsM3u8 - Contenu du playlist d'encodages m3u8
- * @param {Object} resolutionInfo - { Resolution, FrameRate, Codecs, Url }
+ * @param {Object} resolutionInfo - { Resolution, FrameRate, Codecs, Video, Url }
  * @returns {string|null} URL du stream correspondant, ou null
  */
 function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
+    if (!encodingsM3u8 || !resolutionInfo || typeof resolutionInfo.Resolution !== 'string') return null;
     const encodingsLines = encodingsM3u8.replaceAll('\r', '').split('\n');
     const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);
+    const targetFamily = videoCodecFamily(resolutionInfo.Codecs);
+    const targetGroup = resolutionInfo.Video || '';
     let matchedResolutionUrl = null;
     let matchedFrameRate = false;
+    let namedGroupUrl = null;
     let closestResolutionUrl = null;
     let closestResolutionDifference = Infinity;
+    let unknownClosestUrl = null;
+    let unknownClosestDifference = Infinity;
+    let fallbackClosestUrl = null;
+    let fallbackClosestDifference = Infinity;
     for (let i = 0; i < encodingsLines.length - 1; i++) {
-        if (encodingsLines[i].startsWith('#EXT-X-STREAM-INF') && encodingsLines[i + 1].includes('.m3u8')) {
+        const nextLine = encodingsLines[i + 1] ? encodingsLines[i + 1].trim() : '';
+        if (
+            encodingsLines[i].startsWith('#EXT-X-STREAM-INF') &&
+            nextLine &&
+            !nextLine.startsWith('#') &&
+            (nextLine.includes('.m3u8') || nextLine.includes('://'))
+        ) {
             const attributes = parseAttributes(encodingsLines[i]);
             const resolution = attributes['RESOLUTION'];
             const frameRate = attributes['FRAME-RATE'];
-            if (resolution) {
+            const family = videoCodecFamily(attributes['CODECS']);
+            if (!resolution) continue;
+            const [width, height] = resolution.split('x').map(Number);
+            const difference = Math.abs(width * height - targetWidth * targetHeight);
+            const knownSameFamily = targetFamily === 'unknown' || (family === targetFamily && family !== 'unknown');
+            const unknownFamily = family === 'unknown';
+            if (knownSameFamily) {
+                if (targetGroup && attributes['VIDEO'] === targetGroup && !namedGroupUrl) {
+                    namedGroupUrl = nextLine;
+                }
                 if (
                     resolution == resolutionInfo.Resolution &&
                     (!matchedResolutionUrl || (!matchedFrameRate && frameRate == resolutionInfo.FrameRate))
                 ) {
-                    matchedResolutionUrl = encodingsLines[i + 1];
+                    matchedResolutionUrl = nextLine;
                     matchedFrameRate = frameRate == resolutionInfo.FrameRate;
                     if (matchedFrameRate) {
                         return matchedResolutionUrl;
                     }
                 }
-                const [width, height] = resolution.split('x').map(Number);
-                const difference = Math.abs(width * height - targetWidth * targetHeight);
                 if (difference < closestResolutionDifference) {
-                    closestResolutionUrl = encodingsLines[i + 1];
+                    closestResolutionUrl = nextLine;
                     closestResolutionDifference = difference;
                 }
+            } else if (unknownFamily) {
+                if (difference < unknownClosestDifference) {
+                    unknownClosestUrl = nextLine;
+                    unknownClosestDifference = difference;
+                }
+            } else if (difference < fallbackClosestDifference) {
+                fallbackClosestUrl = nextLine;
+                fallbackClosestDifference = difference;
             }
         }
     }
-    return closestResolutionUrl;
+    return (
+        matchedResolutionUrl || namedGroupUrl || closestResolutionUrl || unknownClosestUrl || fallbackClosestUrl || null
+    );
+}
+
+/**
+ * Identifiant de la prochaine requête de reload du player (worker → page → worker).
+ * @type {number}
+ */
+let playerReloadRequestSeq = 0;
+
+/**
+ * Requêtes de reload du player en attente de confirmation de la page.
+ * @type {Map<string, Function>}
+ */
+const pendingPlayerReloadRequests = new Map();
+
+/**
+ * Demande un reload du player à la page et attend sa confirmation.
+ *
+ * Le worker ne bascule sur `ModifiedM3U8` et ne blanke la playlist enhanced
+ * que si la page confirme avoir rechargé le player. La page répond
+ * `PlayerReloadResult` avec le résultat de `doTwitchPlayerTask` ; sans réponse
+ * dans le délai, la demande est considérée comme refusée.
+ *
+ * @param {string} reloadKind - Type de reload ('codec-swap', …)
+ * @param {number} [timeoutMs=1500] - Délai maximal d'attente de la confirmation (ms)
+ * @returns {Promise<boolean>} true si la page confirme le reload, false sinon
+ */
+function requestPlayerReload(reloadKind, timeoutMs) {
+    return new Promise(function (resolve) {
+        let settled = false;
+        const requestId = 'reload-' + ++playerReloadRequestSeq + '-' + Date.now();
+        const waitMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 1500;
+        let timer = null;
+        const finish = function (reloaded) {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            pendingPlayerReloadRequests.delete(requestId);
+            resolve(reloaded === true);
+        };
+        timer = setTimeout(function () {
+            finish(false);
+        }, waitMs);
+        pendingPlayerReloadRequests.set(requestId, finish);
+        postMessage({
+            key: 'ReloadPlayer',
+            kind: reloadKind,
+            requestId: requestId
+        });
+    });
+}
+
+/**
+ * Traite la confirmation de reload envoyée par la page (`PlayerReloadResult`).
+ *
+ * @param {string} requestId - Identifiant de la requête de reload
+ * @param {boolean} reloaded - true si le reload a été effectué
+ * @returns {void}
+ */
+function handlePlayerReloadResult(requestId, reloaded) {
+    const finish = pendingPlayerReloadRequests.get(requestId);
+    if (finish) {
+        finish(reloaded === true);
+    }
 }
 
 /**
@@ -2001,9 +2304,11 @@ async function processM3U8(url, textStr, realFetch) {
             ChannelName: '',
             IsShowingAd: false,
             LastPlayerReload: 0,
+            LastCodecSwapAttempt: 0,
             EncodingsM3U8: null,
             ModifiedM3U8: null,
             IsUsingModifiedM3U8: false,
+            PendingCodecSwap: false,
             UsherParams: '',
             RequestedAds: new Set(),
             Urls: {},
@@ -2052,32 +2357,78 @@ async function processM3U8(url, textStr, realFetch) {
             }
         }
         const currentResolution = streamInfo.Urls[url];
-        let isHevc = false;
+        const currentCodecFamily = currentResolution ? videoCodecFamily(currentResolution.Codecs) : 'unknown';
+        const isEnhanced = currentCodecFamily === 'hevc' || currentCodecFamily === 'av1';
         if (currentResolution) {
-            isHevc = currentResolution.Codecs.startsWith('hev') || currentResolution.Codecs.startsWith('hvc');
+            // Garde anti-boucle : ne pas re-déclencher le reload codec juste après un reload.
+            const postAdReentryGuardMs = 8000;
+            const recentlyReloaded =
+                streamInfo.LastPlayerReload && Date.now() - streamInfo.LastPlayerReload < postAdReentryGuardMs;
+            // Retente la bascule AVC 3 s après un refus (player en pause ou absent).
+            const codecSwapRetryMs = 3000;
+            const recentlyAttempted =
+                streamInfo.LastCodecSwapAttempt && Date.now() - streamInfo.LastCodecSwapAttempt < codecSwapRetryMs;
             if (
-                ((isHevc && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) &&
+                ((isEnhanced && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) &&
                 streamInfo.ModifiedM3U8 &&
-                !streamInfo.IsUsingModifiedM3U8
+                !streamInfo.IsUsingModifiedM3U8 &&
+                !recentlyReloaded &&
+                !recentlyAttempted
             ) {
-                streamInfo.IsUsingModifiedM3U8 = true;
-                streamInfo.LastPlayerReload = Date.now();
-                postMessage({
-                    key: 'ReloadPlayer'
-                });
+                streamInfo.LastCodecSwapAttempt = Date.now();
+                // Pendant la confirmation, le master peut déjà servir ModifiedM3U8 au nouveau
+                // player ; la playlist enhanced n'est blankée qu'après confirmation.
+                streamInfo.PendingCodecSwap = true;
+                let reloaded = false;
+                try {
+                    reloaded = await requestPlayerReload('codec-swap', 1500);
+                } catch (reloadErr) {
+                    console.log(
+                        'Demande de reload codec-swap en erreur : ' +
+                            (reloadErr && reloadErr.message ? reloadErr.message : reloadErr)
+                    );
+                }
+                streamInfo.PendingCodecSwap = false;
+                if (reloaded) {
+                    streamInfo.IsUsingModifiedM3U8 = true;
+                    streamInfo.LastPlayerReload = Date.now();
+                    console.log(
+                        'Variante ' +
+                            currentCodecFamily +
+                            ' (' +
+                            (currentResolution.Resolution || '?') +
+                            ') — rechargement du player sur les variantes AVC'
+                    );
+                } else {
+                    console.log(
+                        'Reload codec-swap non confirmé (player en pause ou absent) — playlist ' +
+                            currentCodecFamily +
+                            ' servie sans blankage' +
+                            (isEnhanced ? ' (backup AVC désactivé)' : '')
+                    );
+                }
             }
             let backupPlayerType = null;
             let backupM3u8 = null;
+            let backupBaseUrl = null;
             let fallbackM3u8 = null;
+            let fallbackBaseUrl = null;
             let startIndex = 0;
             let isDoingMinimalRequests = false;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
                 startIndex = PlayerReloadMinimalRequestsPlayerIndex;
                 isDoingMinimalRequests = true;
             }
+            // Flux enhanced-only (aucune variante AVC dans le master) ou bascule AVC non
+            // confirmée : pas de backup AVC, un player HEVC/AV1 ne peut pas décoder les
+            // segments AVC (erreur #4000) et le contenu enhanced doit rester lisible.
+            const allowBackup = !isEnhanced || !!streamInfo.IsUsingModifiedM3U8;
+            if (!allowBackup && !streamInfo.ModifiedM3U8) {
+                console.log('Flux enhanced-only sans variante AVC — backup désactivé');
+            }
             for (
                 let playerTypeIndex = startIndex;
-                !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length;
+                allowBackup && !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length;
                 playerTypeIndex++
             ) {
                 const playerType = BackupPlayerTypes[playerTypeIndex];
@@ -2113,12 +2464,14 @@ async function processM3U8(url, textStr, realFetch) {
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
+                            if (!streamM3u8Url) throw new Error('no backup variant url');
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
                                 if (m3u8Text) {
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
+                                        fallbackBaseUrl = streamM3u8Url;
                                     }
                                     if (
                                         (!m3u8Text.includes(AdSignifier) &&
@@ -2127,6 +2480,7 @@ async function processM3U8(url, textStr, realFetch) {
                                     ) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
+                                        backupBaseUrl = streamM3u8Url;
                                         break;
                                     }
                                     if (isFullyCachedPlayerType) {
@@ -2135,6 +2489,7 @@ async function processM3U8(url, textStr, realFetch) {
                                     if (isDoingMinimalRequests) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
+                                        backupBaseUrl = streamM3u8Url;
                                         break;
                                     }
                                 }
@@ -2150,9 +2505,10 @@ async function processM3U8(url, textStr, realFetch) {
             if (!backupM3u8 && fallbackM3u8) {
                 backupPlayerType = FallbackPlayerType;
                 backupM3u8 = fallbackM3u8;
+                backupBaseUrl = fallbackBaseUrl;
             }
             if (backupM3u8) {
-                textStr = backupM3u8;
+                textStr = backupBaseUrl ? absolutizePlaylistUris(backupM3u8, backupBaseUrl) : backupM3u8;
                 adBlocked = !backupM3u8.includes(AdSignifier);
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
@@ -2162,9 +2518,9 @@ async function processM3U8(url, textStr, realFetch) {
         } else {
             console.log('Ads may leak due to missing resolution info for ' + url);
         }
-        const stripHevc = isHevc && streamInfo.ModifiedM3U8;
-        if (IsAdStrippingEnabled || stripHevc) {
-            textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+        const stripEnhanced = isEnhanced && streamInfo.IsUsingModifiedM3U8;
+        if (IsAdStrippingEnabled || stripEnhanced) {
+            textStr = stripAdSegments(textStr, stripEnhanced, streamInfo);
             if (streamInfo.HasBlockedAdSegments) {
                 adBlocked = true;
             }
@@ -2179,7 +2535,8 @@ async function processM3U8(url, textStr, realFetch) {
             streamInfo.IsUsingModifiedM3U8 = false;
             streamInfo.LastPlayerReload = Date.now();
             postMessage({
-                key: 'ReloadPlayer'
+                key: 'ReloadPlayer',
+                kind: 'early'
             });
         } else {
             postMessage({
@@ -2215,7 +2572,8 @@ async function processM3U8(url, textStr, realFetch) {
          PlayerBufferingPrerollCheckEnabled, PlayerBufferingPrerollCheckOffset,
          updateAdblockBanner, postTwitchWorkerMessage, playerBufferState,
          monitorPlayerBuffering, isActivelyStrippingAds, doTwitchPlayerTask,
-         playerForMonitoringBuffering, tnsDiagEnabled, reportDiagAdUi, isDiagAdElementVisible */
+         playerForMonitoringBuffering, tnsDiagEnabled, reportDiagAdUi, isDiagAdElementVisible,
+         playerErrorState */
 
 /**
  * Récupère l'instance du player Twitch et son état React en parcourant l'arbre React.
@@ -2287,9 +2645,10 @@ function getPlayerAndState() {
  *
  * @param {boolean} isPausePlay - Si true, fait pause puis play
  * @param {boolean} isReload - Si true, recharge le player (setSrc)
+ * @param {string} [reloadKind] - Type de reload ('codec-swap', 'early', 'error-recovery', …)
  * @returns {boolean} true si l'action a été effectuée, false sinon
  */
-function doTwitchPlayerTask(isPausePlay, isReload) {
+function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {
     const playerAndState = getPlayerAndState();
     if (!playerAndState) {
         console.log('Could not find react root');
@@ -2305,7 +2664,13 @@ function doTwitchPlayerTask(isPausePlay, isReload) {
         console.log('Could not find player state');
         return false;
     }
-    if (player.isPaused() || player.core?.paused) {
+    const wasPaused = player.isPaused() || player.core?.paused;
+    // Un player arrêté sur erreur (#4000…) est vu comme en pause : seul
+    // 'error-recovery' est autorisé à remplacer un player en pause.
+    if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {
+        if (isReload) {
+            console.log('Reload request (' + (reloadKind || 'no kind') + ') ignored — player is paused');
+        }
         return false;
     }
     playerBufferState.lastFixTime = Date.now();
@@ -2334,7 +2699,8 @@ function doTwitchPlayerTask(isPausePlay, isReload) {
                 localStorage.setItem(lsKeyQuality, JSON.stringify({ default: player.core.state.quality.group }));
             }
         } catch {}
-        console.log('Reloading Twitch player');
+        playerBufferState.lastReloadAt = Date.now();
+        console.log('Reloading Twitch player (hard' + (reloadKind ? ' — ' + reloadKind : '') + ')');
         playerState.setSrc({ isNewMediaPlayerInstance: true, refreshAccessToken: true });
         postTwitchWorkerMessage('TriggeredPlayerReload');
         player.play();
@@ -2523,6 +2889,110 @@ function hideTwitchAdOverlays() {
 }
 
 /**
+ * Détecte le code d'erreur player affiché par Twitch (overlay #1000/#2000/#3000/#4000).
+ *
+ * @returns {string|null} Code d'erreur ('4000', …) ou null
+ */
+function findPlayerErrorCode() {
+    const root = document.querySelector('[data-a-target="video-player"]') || document.querySelector('.video-player');
+    const match = root ? /(?:Error|Erreur|Fehler)\s*#([1-4]000)\b/i.exec(root.textContent || '') : null;
+    return match ? match[1] : null;
+}
+
+/**
+ * Décide si l'overlay d'erreur player doit déclencher un reload de récupération.
+ *
+ * Seulement si l'erreur est visible depuis au moins 2 s et qu'un reload du script
+ * vient d'avoir lieu (60 s) ou qu'une pub est en cours. Limites : 15 s entre deux
+ * tentatives, 2 tentatives par 10 minutes, puis abandon temporaire.
+ *
+ * @param {string|null} code - Code d'erreur détecté
+ * @param {number} now - Timestamp courant (ms)
+ * @param {number} errorVisibleMs - Durée d'affichage de l'erreur (ms)
+ * @param {number} sinceVaftReloadMs - Temps depuis le dernier reload du script (ms)
+ * @param {boolean} inAdBreak - true si une pub est en cours de blocage
+ * @returns {{reload: boolean, log: string}|null} Plan d'action ou null
+ */
+function planPlayerErrorRecovery(code, now, errorVisibleMs, sinceVaftReloadMs, inAdBreak) {
+    if (!code) return null;
+    if (!(sinceVaftReloadMs <= 60000) && !inAdBreak) return null;
+    if (errorVisibleMs < 2000) return null;
+    const recoveries = playerErrorState.recoveries;
+    while (recoveries.length > 0 && now - recoveries[0] > 600000) {
+        recoveries.shift();
+    }
+    if (recoveries.length > 0 && now - recoveries[recoveries.length - 1] < 15000) return null;
+    if (recoveries.length >= 2) {
+        if (now - playerErrorState.gaveUpAt < 600000) return null;
+        playerErrorState.gaveUpAt = now;
+        return {
+            reload: false,
+            log:
+                'Player error #' +
+                code +
+                ' toujours présent après 2 reloads de récupération en 10 min — abandon temporaire (F5 pour recharger la page)'
+        };
+    }
+    recoveries.push(now);
+    return {
+        reload: true,
+        log:
+            'Player error #' +
+            code +
+            ' après un reload du script ou pendant une pub — remplacement du player (' +
+            recoveries.length +
+            '/2 en 10 min)'
+    };
+}
+
+/**
+ * Surveille l'overlay d'erreur Twitch et remplace le player si l'erreur suit un
+ * reload du script (ex. swap HEVC→AVC en 2K/4K) ou survient pendant une pub.
+ *
+ * @returns {void}
+ */
+function checkPlayerErrorRecovery() {
+    try {
+        if (!document.querySelector) return;
+        const code = findPlayerErrorCode();
+        if (!code) {
+            playerErrorState.firstSeenAt = 0;
+            playerErrorState.logged = false;
+            return;
+        }
+        const now = Date.now();
+        if (!playerErrorState.firstSeenAt) playerErrorState.firstSeenAt = now;
+        const sinceReloadMs = playerBufferState.lastReloadAt ? now - playerBufferState.lastReloadAt : Infinity;
+        if (!playerErrorState.logged) {
+            playerErrorState.logged = true;
+            console.log(
+                'Player error #' +
+                    code +
+                    ' affiché — dernier reload du script : ' +
+                    (playerBufferState.lastReloadAt ? (sinceReloadMs / 1000).toFixed(1) + 's' : 'aucun') +
+                    ', pub en cours : ' +
+                    (isActivelyStrippingAds ? 'oui' : 'non')
+            );
+        }
+        const plan = planPlayerErrorRecovery(
+            code,
+            now,
+            now - playerErrorState.firstSeenAt,
+            sinceReloadMs,
+            !!isActivelyStrippingAds
+        );
+        if (plan) {
+            console.log(plan.log);
+            if (plan.reload) {
+                doTwitchPlayerTask(false, true, 'error-recovery');
+            }
+        }
+    } catch (err) {
+        return;
+    }
+}
+
+/**
  * Boucle de surveillance du buffering du player.
  *
  * Détecte quand le player est coincé (position et buffer qui n'évoluent plus)
@@ -2536,6 +3006,7 @@ function monitorPlayerBuffering() {
         return;
     }
     hideTwitchAdOverlays();
+    checkPlayerErrorRecovery();
     if (playerForMonitoringBuffering) {
         try {
             const player = playerForMonitoringBuffering.player;
@@ -4565,7 +5036,7 @@ function injectHeaderButtons(disabledOnly) {
  * VERSION (source unique). Sert aux logs de démarrage / diagnostic.
  * @type {string}
  */
-const ourScriptVersion = '1.1.13';
+const ourScriptVersion = '1.1.14';
 
 /**
  * Détection de conflit avec une autre version du script.

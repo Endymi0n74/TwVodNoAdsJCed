@@ -367,12 +367,22 @@ function buildBlob(initialFlags) {
         const diagMessages = [];
         const postMessage = function (msg) { diagMessages.push(msg); };
         let processM3U8Calls = 0;
+        let throwInProcessM3U8 = false;
+        let SkipPlayerReloadOnHevc = false;
+        let AlwaysReloadPlayerOnAd = false;
+        let ForceAccessTokenPlayerType = '';
         function buildVodPlaylist() { return Promise.resolve(new Response('BY-PASSED-PLAYLIST', { status: 200 })); }
+        function getServerTimeFromM3u8() { return null; }
+        function replaceServerTimeInM3u8(text) { return text; }
         async function processM3U8(url, text) {
             processM3U8Calls++;
+            if (throwInProcessM3U8) throw new Error('boom processM3U8');
             StreamInfosByUrl[url] = { HasBlockedAdSegments: text.includes('ADSEG.ts') && !url.includes('leak') };
             return text.replace(/ADSEG\.ts/g, 'STRIPPED.ts');
         }
+        ${extractHook('parseAttributes')}
+        ${extractHook('videoCodecFamily')}
+        ${extractHook('absolutizePlaylistUris')}
         ${extractHook('isVodAdHost')}
         ${extractHook('isTwitchAdProxyUrl')}
         ${extractHook('removeAdSlotMarkers')}
@@ -395,6 +405,9 @@ function buildBlob(initialFlags) {
             },
             getFlags: function() { return { ads: tnsAdsEnabled, vods: tnsVodsEnabled }; },
             getProcessM3U8Calls: function() { return processM3U8Calls; },
+            getStreamInfos: function() { return StreamInfos; },
+            getStreamInfosByUrl: function() { return StreamInfosByUrl; },
+            setThrowInProcessM3U8: function(v) { throwInProcessM3U8 = !!v; },
             AdSegmentCache: AdSegmentCache,
             setDiagEnabled: function(v) {
                 tnsDiagEnabled = !!v;
@@ -411,6 +424,95 @@ function buildBlob(initialFlags) {
         };
     `;
     return new Function(scope)();
+}
+
+async function testEnhancedMaster() {
+    console.log('  master 2K (HEVC/AV1) : swap AVC, groupes copiés, CODECS/RESOLUTION absents tolérés');
+    const blob = buildBlob({ ads: true, vods: true });
+    const MASTER_2K = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=9224531,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=60.000,AUDIO="aud2",VIDEO="chunked-hi",SUBTITLES="sub-hi"',
+        'https://e1.playlist.ttvnw.net/v1/playlist/hevc1440.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=5224532,CODECS="hev1.1.6.L123.90.0.0.0.0.0,mp4a.40.2",RESOLUTION=1080x1920,FRAME-RATE=60.000',
+        'https://e1.playlist.ttvnw.net/v1/playlist/hevcportrait.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=7635509,CODECS="avc1.4D402A,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60.000,AUDIO="aud-avc",VIDEO="chunked",SUBTITLES="sub-avc"',
+        'https://e1.playlist.ttvnw.net/v1/playlist/avc1080.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3233003,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60.000',
+        'https://e1.playlist.ttvnw.net/v1/playlist/avc720.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=210452,CODECS="mp4a.40.2"',
+        'https://e1.playlist.ttvnw.net/v1/playlist/audio.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=640360,RESOLUTION=640x360',
+        'https://e1.playlist.ttvnw.net/v1/playlist/nocodecs.m3u8',
+        ''
+    ].join('\n');
+    const MASTER_MISSING_RES = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=9224531,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2"',
+        'https://e1.playlist.ttvnw.net/v1/playlist/hevc-nores.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=7635509,CODECS="avc1.4D402A,mp4a.40.2",RESOLUTION=1920x1080',
+        'https://e1.playlist.ttvnw.net/v1/playlist/avc1080.m3u8',
+        ''
+    ].join('\n');
+    const MEDIA = '#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/seg.ts\n';
+    globalThis.fetch = (url) => {
+        url = String(url);
+        if (url.includes('/channel/hls/chan2k.m3u8')) return Promise.resolve(new Response(MASTER_2K, { status: 200 }));
+        if (url.includes('/channel/hls/chan-nores.m3u8')) {
+            return Promise.resolve(new Response(MASTER_MISSING_RES, { status: 200 }));
+        }
+        if (url.includes('playlist.ttvnw.net')) return Promise.resolve(new Response(MEDIA, { status: 200 }));
+        return Promise.resolve(new Response('nf', { status: 404 }));
+    };
+    blob.hookWorkerFetch();
+    const hookedFetch = globalThis.fetch;
+    let r = await hookedFetch('https://usher.ttvnw.net/api/v2/channel/hls/chan2k.m3u8?stamp=1', {});
+    assert((await r.text()) === MASTER_2K, '2K : master brut servi au premier chargement');
+    let si = blob.getStreamInfos()['chan2k'];
+    assert(si && typeof si.ModifiedM3U8 === 'string', '2K : ModifiedM3U8 construit');
+    const modLines = si.ModifiedM3U8.split('\n');
+    const idx1440 = modLines.findIndex((l) => l.includes('RESOLUTION=2560x1440'));
+    assert(idx1440 >= 0 && modLines[idx1440].includes('CODECS="avc1.4D402A,mp4a.40.2"'), '2K : variant 1440p HEVC → CODECS AVC');
+    assert(
+        modLines[idx1440].includes('AUDIO="aud-avc"') &&
+            modLines[idx1440].includes('VIDEO="chunked"') &&
+            modLines[idx1440].includes('SUBTITLES="sub-avc"'),
+        '2K : groupes AUDIO/VIDEO/SUBTITLES copiés depuis le variant AVC cible'
+    );
+    assert(
+        modLines[idx1440 + 1].startsWith('https://e1.playlist.ttvnw.net/v1/playlist/avc1080.m3u8') &&
+            modLines[idx1440 + 1].endsWith(' '),
+        '2K : URL 1440p remplacée par l’URL AVC 1080p unique (espaces finaux)'
+    );
+    const idxPortrait = modLines.findIndex((l) => l.includes('RESOLUTION=1080x1920'));
+    assert(idxPortrait >= 0 && modLines[idxPortrait].includes('CODECS="avc1.4D402A,mp4a.40.2"'), '2K : variant portrait HEVC → AVC');
+    assert(
+        modLines.some((l) => l.startsWith('#EXT-X-STREAM-INF') && l.includes('CODECS="mp4a.40.2"')) &&
+            modLines.some((l) => l.includes('RESOLUTION=640x360')),
+        '2K : lignes sans CODECS ou sans RESOLUTION conservées sans exception'
+    );
+    assert(si.Urls['https://e1.playlist.ttvnw.net/v1/playlist/avc1080.m3u8'].Video === 'chunked', '2K : groupe VIDEO enregistré');
+    assert(si.Urls['https://e1.playlist.ttvnw.net/v1/playlist/nocodecs.m3u8'].Codecs === '', '2K : CODECS absent → chaîne vide');
+    // Reload sur le master (probe 200) : le cache ModifiedM3U8 est conservé et servi
+    si.PendingCodecSwap = true;
+    r = await hookedFetch('https://usher.ttvnw.net/api/v2/channel/hls/chan2k.m3u8?stamp=1', {});
+    assert(
+        (await r.text()) === si.ModifiedM3U8,
+        '2K : master modifié AVC servi pendant la demande de swap (PendingCodecSwap)'
+    );
+    si.PendingCodecSwap = false;
+    si.IsUsingModifiedM3U8 = true;
+    r = await hookedFetch('https://usher.ttvnw.net/api/v2/channel/hls/chan2k.m3u8?stamp=1', {});
+    const servedAfterReload = await r.text();
+    assert(servedAfterReload === si.ModifiedM3U8, '2K : après reload, le master modifié AVC est resservi');
+    // Master avec HEVC sans RESOLUTION : pas de throw, réponse servie
+    r = await hookedFetch('https://usher.ttvnw.net/api/v2/channel/hls/chan-nores.m3u8?stamp=1', {});
+    const noresText = await r.text();
+    assert(noresText === MASTER_MISSING_RES, '2K : master HEVC sans RESOLUTION servi sans blocage');
+    // Erreur dans processM3U8 → playlist d’origine servie (pas de promesse en suspens)
+    blob.setThrowInProcessM3U8(true);
+    r = await hookedFetch('https://e1.playlist.ttvnw.net/v1/playlist/broken.m3u8', {});
+    const fallbackText = await r.text();
+    assert(r.status === 200 && fallbackText === MEDIA, 'erreur processM3U8 : réponse d’origine servie (playlist inchangée, pas de hang)');
 }
 
 async function testGates() {
@@ -802,6 +904,7 @@ async function main() {
         ['métadonnées manquantes → 403', () => testMissingMetadata()],
         ['aucune qualité valide → 403', () => testNoQuality()],
         ['retry GQL (1 échec puis succès)', () => testGqlRetry()],
+        ['master 2K (simulation blob)', () => testEnhancedMaster()],
         ['portes pubs/VODs (simulation blob)', () => testGates()]
     ];
     for (const [name, fn] of tests) {

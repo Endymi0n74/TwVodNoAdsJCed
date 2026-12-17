@@ -76,5 +76,17 @@ const playerBufferState = {
     bufferDuration: 0,
     numSame: 0,
     lastFixTime: 0,
+    lastReloadAt: 0,
     isLive: true
+};
+
+/**
+ * État de la récupération d'erreur player (overlay #1000/#2000/#3000/#4000).
+ * @type {{firstSeenAt: number, logged: boolean, recoveries: Array<number>, gaveUpAt: number}}
+ */
+const playerErrorState = {
+    firstSeenAt: 0,
+    logged: false,
+    recoveries: [],
+    gaveUpAt: 0
 };
