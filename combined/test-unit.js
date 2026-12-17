@@ -215,6 +215,7 @@ console.log('\n▶ shouldBlockVodAdRequest');
     function makeBlocker({ pathname, hostname, search, ads }) {
         const sandboxCode = `
             let tnsAdsEnabled = ${ads};
+            let tnsDiagEnabled = false;
             let vodAdBlockCount = 0;
             let csaiAdBlockCount = 0;
             const stats = { adsBlocked: 0, vodAdsBlocked: 0, vodsUnlocked: 0 };
@@ -367,6 +368,7 @@ async function testVodAdHooks() {
         let ClientIntegrityHeader = null;
         let AuthorizationHeader = null;
         let tnsAdsEnabled = true;
+        let tnsDiagEnabled = false;
         let vodAdBlockCount = 0;
         let csaiAdBlockCount = 0;
         let ForceAccessTokenPlayerType = 'popout';
@@ -449,15 +451,19 @@ function testStatsPanel() {
         const stats = { adsBlocked: 3, vodAdsBlocked: 5, vodsUnlocked: 2 };
         let tnsAdsEnabled = true;
         let tnsVodsEnabled = true;
+        let tnsDiagEnabled = false;
         const localStorage = { setItem() {} };
-        const applyFeatureFlag = () => {};
-        const panelState = { el: null, values: {} };
+        const diagSetCalls = [];
+        const setDiagMode = (v) => { diagSetCalls.push(v); tnsDiagEnabled = v; };
+        const featureCalls = [];
+        const applyFeatureFlag = (f, v) => { featureCalls.push([f, v]); };
+        const panelState = { el: null, values: {}, clickHandler: null };
         const statsBtn = { getBoundingClientRect: () => ({ bottom: 40, left: 100 }) };
         function makePanel() {
             return {
                 style: {},
                 innerHTML: '',
-                addEventListener() {},
+                addEventListener(type, fn) { if (type === 'click') panelState.clickHandler = fn; },
                 remove() { panelState.el = null; },
                 querySelector(sel) {
                     const m = sel.match(/data-stat="(\\w+)"/);
@@ -486,9 +492,10 @@ function testStatsPanel() {
         };
         ${refreshSrc}
         ${toggleSrc}
-        return { toggleStatsPanel, refreshStatsPanel, stats, panelState };
+        return { toggleStatsPanel, refreshStatsPanel, stats, panelState, diagSetCalls, featureCalls, getDiagEnabled: () => tnsDiagEnabled };
     `;
-    const { toggleStatsPanel, refreshStatsPanel, stats, panelState } = new Function(sandboxCode)();
+    const { toggleStatsPanel, refreshStatsPanel, stats, panelState, diagSetCalls, featureCalls, getDiagEnabled } =
+        new Function(sandboxCode)();
 
     toggleStatsPanel();
     const html = panelState.el ? panelState.el.innerHTML : '';
@@ -498,6 +505,32 @@ function testStatsPanel() {
         'panneau : compteur VOD affiché (5)'
     );
     assert(html.includes('Pubs bloquées') && html.includes('VODs débloquées'), 'panneau : autres compteurs présents');
+    assert(
+        html.includes('Diagnostic VOD') && html.includes('data-diag="1"'),
+        'panneau : ligne « Diagnostic VOD » présente'
+    );
+    const diagRow = {
+        attrs: { 'data-diag': '1', 'data-on': 'false' },
+        getAttribute(n) {
+            return this.attrs[n] !== undefined ? this.attrs[n] : null;
+        },
+        setAttribute(n, v) {
+            this.attrs[n] = String(v);
+        },
+        querySelector() {
+            return null;
+        }
+    };
+    panelState.clickHandler({ target: { closest: (sel) => (sel === '.tns-p-row' ? diagRow : null) } });
+    assert(
+        diagSetCalls.length === 1 && diagSetCalls[0] === true && getDiagEnabled() === true,
+        'panneau : clic ligne diagnostic → setDiagMode(true)'
+    );
+    assert(diagRow.attrs['data-on'] === 'true', 'panneau : ligne diagnostic mise à jour (data-on=true)');
+    assert(
+        featureCalls.length === 0,
+        'panneau : toggle diagnostic ne déclenche pas applyFeatureFlag (pas de reload player)'
+    );
 
     stats.vodAdsBlocked = 9;
     refreshStatsPanel();
@@ -569,6 +602,7 @@ function testVodAdsXhrGuard() {
         .join('\n');
     const sandboxCode = `
         let tnsAdsEnabled = true;
+        let tnsDiagEnabled = false;
         let vodAdBlockCount = 0;
         let csaiAdBlockCount = 0;
         const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
@@ -695,6 +729,7 @@ function testVodAdsDom() {
     function makeSandbox(pathname, hostname, search) {
         const sandboxCode = `
             let tnsAdsEnabled = true;
+            let tnsDiagEnabled = false;
             let vodAdBlockCount = 0;
             let csaiAdBlockCount = 0;
             const VOD_AD_BLOCKED_URL = 'https://blocked-vod-ad.invalid/';
@@ -1280,13 +1315,22 @@ function testWorkerAdBlockWiring() {
         let ClientSession = null;
         let tnsAdsEnabled = true;
         let tnsVodsEnabled = true;
+        let tnsDiagEnabled = false;
         function stripAdSegments() {}
         function getStreamUrlForResolution() {}
         function processM3U8() {}
         function removeAdSlotMarkers() {}
         function isM3u8Url() {}
         function isVodMediaPlaylistUrl() {}
+        function isVodAdDaterangeLine() {}
+        function isVodAdTitle() {}
+        function isVodAdUri() {}
+        function scanVodPlaylist() {}
         function filterVodPlaylist() {}
+        function trimDiagText() {}
+        function collectVodPlaylistAdInfo() {}
+        function recordVodDiagPlaylist() {}
+        function handleVodDiagWorkerMessage(data) { logs.push('diag:' + data.key); }
         function hookWorkerFetch() {}
         function isVodAdHost() {}
         function isTwitchAdProxyUrl() {}
@@ -1339,6 +1383,16 @@ function testWorkerAdBlockWiring() {
     assert(
         env.stats.adsBlocked === 2 && env.logs.length === 2 && env.logs[1].includes('total : 2'),
         'wiring : pub suivante comptée après hasAds:false'
+    );
+    send({ key: 'VodDiagPlaylist', value: {} });
+    assert(
+        env.logs[env.logs.length - 1] === 'diag:VodDiagPlaylist',
+        'wiring : message VodDiagPlaylist relayé à handleVodDiagWorkerMessage'
+    );
+    send({ key: 'VodDiagSnapshot', value: {} });
+    assert(
+        env.logs[env.logs.length - 1] === 'diag:VodDiagSnapshot',
+        'wiring : message VodDiagSnapshot relayé à handleVodDiagWorkerMessage'
     );
 }
 
@@ -1395,7 +1449,7 @@ function testRemoveAdSlotMarkers() {
 // ─── 13. hideTwitchAdOverlays (UI pub Twitch + vidéos pubs autonomes) ───
 function testHideTwitchAdOverlays() {
     console.log('\n▶ hideTwitchAdOverlays (UI pub Twitch + vidéos pubs autonomes)');
-    const funcs = ['isStandaloneAdVideoSrc', 'isStandaloneAdVideoLabel', 'hideTwitchAdOverlays']
+    const funcs = ['isStandaloneAdVideoSrc', 'isStandaloneAdVideoLabel', 'isDiagAdElementVisible', 'hideTwitchAdOverlays']
         .map((name) => extractFunction(SCRIPT_SRC, name))
         .join('\n');
     function makeStyle() {
@@ -1460,6 +1514,9 @@ function testHideTwitchAdOverlays() {
     const videos = [primaryVideo, amazonAdVideo, labeledAdVideo, normalVideo, emptyLabeledVideo];
     const sandboxCode = `
         let tnsAdsEnabled = true;
+        let tnsDiagEnabled = false;
+        const diagReports = [];
+        const reportDiagAdUi = (kind, detail) => diagReports.push({ kind, detail });
         let isActivelyStrippingAds = false;
         let playerForMonitoringBuffering = { player: { getHTMLVideoElement: () => primaryVideo } };
         const document = {
@@ -1473,7 +1530,9 @@ function testHideTwitchAdOverlays() {
             isStandaloneAdVideoSrc,
             isStandaloneAdVideoLabel,
             setAdsEnabled: (v) => { tnsAdsEnabled = v; },
-            setStripping: (v) => { isActivelyStrippingAds = v; }
+            setDiagEnabled: (v) => { tnsDiagEnabled = v; },
+            setStripping: (v) => { isActivelyStrippingAds = v; },
+            diagReports
         };
     `;
     const env = new Function('bySelector', 'videos', 'primaryVideo', sandboxCode)(bySelector, videos, primaryVideo);
@@ -1542,12 +1601,47 @@ function testHideTwitchAdOverlays() {
     env.setStripping(true);
     env.hideTwitchAdOverlays();
     assert(normalOverlay.style.display === 'none', 'stripping actif : ax-overlay masquée');
+
+    sda.style.display = '';
+    sda.className = 'stream-display-ad__wrapper stream-display-ad__wrapper-hidden';
+    label.style.display = '';
+    displayAd.style.display = '';
+    env.setStripping(false);
+    env.setDiagEnabled(true);
+    env.hideTwitchAdOverlays();
+    assert(
+        !env.diagReports.some((r) => r.detail.includes('sda-wrapper')),
+        'diag : wrapper SDA caché (-hidden) non signalé comme pub affichée'
+    );
+    sda.className = '';
+    sda.style.display = '';
+    label.style.display = '';
+    displayAd.style.display = '';
+    env.hideTwitchAdOverlays();
+    assert(
+        env.diagReports.some((r) => r.kind === 'ui' && r.detail.includes('sda-wrapper')),
+        'diag : UI pub sda-wrapper visible signalée à reportDiagAdUi'
+    );
+    assert(
+        env.diagReports.some((r) => r.kind === 'ui' && r.detail.includes('video-ad-label')),
+        'diag : étiquette pub signalée à reportDiagAdUi'
+    );
+    env.setDiagEnabled(false);
 }
 
 // ─── 14. filterVodPlaylist / isVodMediaPlaylistUrl / isM3u8Url (pubs VOD) ───
 function testVodPlaylistFiltering() {
     console.log('\n▶ filterVodPlaylist (pubs VOD /v1/vod/ et index-dvr.m3u8)');
-    const funcs = ['isM3u8Url', 'isVodMediaPlaylistUrl', 'filterVodPlaylist']
+    const funcs = [
+        'isM3u8Url',
+        'isVodMediaPlaylistUrl',
+        'isVodAdDaterangeLine',
+        'isVodAdTitle',
+        'isVodAdUri',
+        'scanVodPlaylist',
+        'filterVodPlaylist',
+        'collectVodPlaylistAdInfo'
+    ]
         .map((name) => extractFunction(SCRIPT_SRC, name))
         .join('\n');
     const logs = [];
@@ -1555,7 +1649,7 @@ function testVodPlaylistFiltering() {
         const AdSegmentCache = new Map();
         const console = { log: (...args) => __logs.push(args.join(' ')) };
         ${funcs}
-        return { isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist, AdSegmentCache };
+        return { isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist, collectVodPlaylistAdInfo, AdSegmentCache };
     `;
     const env = new Function('__logs', sandboxSrc)(logs);
 
@@ -1603,6 +1697,11 @@ function testVodPlaylistFiltering() {
     const cleanOut = env.filterVodPlaylist(clean, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
     assert(cleanOut === clean, 'playlist propre : texte strictement inchangé');
     assert(env.AdSegmentCache.size === 0 && logs.length === 0, 'playlist propre : aucun cache ni log');
+    const cleanInfo = env.collectVodPlaylistAdInfo(clean, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(
+        cleanOut === clean && cleanInfo.hasAds === false && cleanInfo.isMediaPlaylist === true,
+        'cohérence scan : playlist propre → filtre inchangé + diagnostic sans pub'
+    );
 
     console.log('  playlist VOD SSAI marquée (segments Amazon|/DCM|/FT|/numérique/adsquared)');
     const ssai = [
@@ -1669,6 +1768,20 @@ function testVodPlaylistFiltering() {
     );
     env.filterVodPlaylist(ssaiOut, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
     assert(logs.length === 1, 'SSAI : re-filtrage du même playlist sans nouveau log');
+    const ssaiInfo = env.collectVodPlaylistAdInfo(ssai, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(
+        ssaiOut !== ssai &&
+            ssaiInfo.hasAds === true &&
+            ssaiInfo.markerCounts.daterangeAds === 3 &&
+            ssaiInfo.markerCounts.cueOutIn === 2 &&
+            ssaiInfo.markerCounts.adSegments === 5 &&
+            ssaiInfo.flags.hasMafMarker === true &&
+            ssaiInfo.flags.hasAdAttrs === true &&
+            ssaiInfo.flags.hasStitchedMarker === true &&
+            ssaiInfo.flags.hasExplicitAdTitle === true &&
+            ssaiInfo.flags.hasAdUriPattern === true,
+        'cohérence scan : SSAI → filtre modifié + diagnostic 3 DATERANGE, 2 CUE, 5 segments pub, 5 flags'
+    );
 
     console.log('  playlist VOD CSAI marquée-live (marqueurs seuls, segments live)');
     const csai = [
@@ -1702,6 +1815,14 @@ function testVodPlaylistFiltering() {
         'CSAI : aucun segment live mis en cache'
     );
     assert(logs.length === 1, 'CSAI : aucun nouveau log (pas de segment pub)');
+    const csaiInfo = env.collectVodPlaylistAdInfo(csai, 'https://euw32.playlist.ttvnw.net/v1/vod/csai');
+    assert(
+        csaiOut !== csai &&
+            csaiInfo.hasAds === true &&
+            csaiInfo.markerCounts.daterangeAds === 2 &&
+            csaiInfo.markerCounts.adSegments === 0,
+        'cohérence scan : CSAI → filtre modifié + diagnostic 2 DATERANGE, 0 segment pub'
+    );
 
     console.log('  twitch-maf-ad seul (playlist propre) → marqueur retiré, titre non live non classé pub');
     const mafOnly = [
@@ -1712,8 +1833,13 @@ function testVodPlaylistFiltering() {
         ''
     ].join('\n');
     const mafOut = env.filterVodPlaylist(mafOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/maf');
+    const mafInfo = env.collectVodPlaylistAdInfo(mafOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/maf');
     assert(!mafOut.includes('twitch-maf-ad'), 'maf seul : marqueur retiré');
     assert(!env.AdSegmentCache.has('https://cdn.example/custom.ts'), 'maf seul : segment conservé (pas de faux positif)');
+    assert(
+        mafOut !== mafOnly && mafInfo.hasAds === true && mafInfo.markerCounts.adSegments === 0,
+        'cohérence scan : twitch-maf-ad seul → marqueur vu par le diagnostic, 0 segment pub'
+    );
 
     console.log('  ancien DVR index-dvr.m3u8 avec pub SSAI (contenu à titre vide)');
     const dvr = [
@@ -1737,6 +1863,14 @@ function testVodPlaylistFiltering() {
         'DVR : segment pub mis en cache, segment de contenu à titre vide non caché'
     );
     assert(dvrOut.includes('content-dvr.ts'), 'DVR : segment de contenu conservé');
+    const dvrInfo = env.collectVodPlaylistAdInfo(
+        dvr,
+        'https://d2nvs319pecx5r.cloudfront.net/1409221430/1080p60/index-dvr.m3u8'
+    );
+    assert(
+        dvrOut !== dvr && dvrInfo.hasAds === true && dvrInfo.markerCounts.adSegments === 1,
+        'cohérence scan : ancien DVR → filtre modifié + diagnostic 1 segment pub (contenu titre vide exclu)'
+    );
 
     console.log('  URL de segment pub relative résolue contre le playlist');
     const rel = [
@@ -1755,11 +1889,702 @@ function testVodPlaylistFiltering() {
             relOut.includes('live.ts'),
         'segment pub relatif : URL absolue et brute mises en cache'
     );
+    const relInfo = env.collectVodPlaylistAdInfo(rel, 'https://euw32.playlist.ttvnw.net/v1/vod/hash');
+    assert(
+        relOut !== rel &&
+            relInfo.hasAds === true &&
+            relInfo.adSegments.length === 1 &&
+            relInfo.adSegments[0].uri === 'https://euw32.playlist.ttvnw.net/v1/vod/adrel.ts',
+        'cohérence scan : URL relative résolue à l’identique par le filtre et le diagnostic'
+    );
+
+    console.log('  cas limites alignés filtre/diagnostic (quartile seul, CUE-IN seul, titre Amazon sans pipe)');
+    const quartileOnly = [
+        '#EXTM3U',
+        '#EXT-X-DATERANGE:ID="q1",CLASS="twitch-ad-quartile",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/q-live.ts',
+        ''
+    ].join('\n');
+    const quartileOut = env.filterVodPlaylist(quartileOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/q');
+    const quartileInfo = env.collectVodPlaylistAdInfo(quartileOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/q');
+    assert(
+        !quartileOut.includes('twitch-ad-quartile') &&
+            quartileOut.includes('q-live.ts') &&
+            quartileInfo.hasAds === true &&
+            quartileInfo.markerCounts.daterangeAds === 1 &&
+            quartileInfo.flags.hasStitchedMarker === false,
+        'cas limite : marqueur twitch-ad-quartile seul retiré par le filtre et compté par le diagnostic'
+    );
+    const cueInOnly = [
+        '#EXTM3U',
+        '#EXT-X-CUE-IN',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/cuein-live.ts',
+        ''
+    ].join('\n');
+    const cueInOut = env.filterVodPlaylist(cueInOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/cuein');
+    const cueInInfo = env.collectVodPlaylistAdInfo(cueInOnly, 'https://euw32.playlist.ttvnw.net/v1/vod/cuein');
+    assert(
+        !cueInOut.includes('#EXT-X-CUE-IN') &&
+            cueInOut.includes('cuein-live.ts') &&
+            cueInInfo.hasAds === true &&
+            cueInInfo.markerCounts.cueOutIn === 1 &&
+            cueInInfo.flags.hasStitchedMarker === false,
+        'cas limite : CUE-IN seul retiré par le filtre et compté par le diagnostic'
+    );
+    const amazonNoPipe = [
+        '#EXTM3U',
+        '#EXTINF:2.000,Amazon',
+        'https://ads.example/amazon-nopipe.ts',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/nopipe-live.ts',
+        ''
+    ].join('\n');
+    const amazonOut = env.filterVodPlaylist(amazonNoPipe, 'https://euw32.playlist.ttvnw.net/v1/vod/nopipe');
+    const amazonInfo = env.collectVodPlaylistAdInfo(amazonNoPipe, 'https://euw32.playlist.ttvnw.net/v1/vod/nopipe');
+    assert(
+        env.AdSegmentCache.has('https://ads.example/amazon-nopipe.ts') &&
+            amazonOut.includes('nopipe-live.ts') &&
+            amazonInfo.hasAds === true &&
+            amazonInfo.flags.hasExplicitAdTitle === true &&
+            amazonInfo.flags.hasAdUriPattern === false &&
+            amazonInfo.markerCounts.adSegments === 1 &&
+            amazonInfo.adSegments[0].reason === 'titre',
+        'cas limite : titre Amazon sans pipe classé pub par le filtre et le diagnostic (flag dérivé du même test)'
+    );
+    const purityLogs = [];
+    const purityEnv = new Function('__logs', sandboxSrc)(purityLogs);
+    const purityInfo = purityEnv.collectVodPlaylistAdInfo(ssai, 'https://euw32.playlist.ttvnw.net/v1/vod/abc');
+    assert(
+        purityInfo.hasAds === true &&
+            purityInfo.markerCounts.adSegments === 5 &&
+            purityEnv.AdSegmentCache.size === 0 &&
+            purityLogs.length === 0,
+        'collectVodPlaylistAdInfo : lecture seule (aucune écriture AdSegmentCache, aucun log)'
+    );
 
     const master =
         '#EXTM3U\n#EXT-X-DATERANGE:ID="a",CLASS="twitch-stitched-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nchunked.m3u8\n';
     assert(env.filterVodPlaylist(master, 'https://usher.ttvnw.net/vod/x.m3u8') === master, 'master : inchangé');
+    const masterInfo = env.collectVodPlaylistAdInfo(master, 'https://usher.ttvnw.net/vod/x.m3u8');
+    assert(
+        masterInfo.isMediaPlaylist === false && masterInfo.hasAds === false,
+        'cohérence scan : master → non média, diagnostic sans pub'
+    );
     assert(env.filterVodPlaylist(null, 'https://x') === null, 'entrée non-string : retournée telle quelle');
+}
+
+// ─── 15. Mode diagnostic VOD (collecte, captures, rapport) ───
+async function testVodDiagMode() {
+    console.log('\n▶ Mode diagnostic VOD (analyse marqueurs, captures, rapport)');
+    const workerFuncs = [
+        'isVodAdDaterangeLine',
+        'isVodAdTitle',
+        'isVodAdUri',
+        'scanVodPlaylist',
+        'filterVodPlaylist',
+        'trimDiagText',
+        'collectVodPlaylistAdInfo',
+        'recordVodDiagPlaylist'
+    ]
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const posted = [];
+    const workerSandbox = `
+        const AdSegmentCache = new Map();
+        let tnsAdsEnabled = true;
+        let tnsDiagEnabled = true;
+        let lastVodDiagCapture = null;
+        let lastAdVodDiagCapture = null;
+        let lastVodDiagSentKey = '';
+        let lastVodDiagSentAt = 0;
+        const console = { log: () => {} };
+        const postMessage = (msg) => __posted.push(msg);
+        ${workerFuncs}
+        return {
+            collectVodPlaylistAdInfo,
+            filterVodPlaylist,
+            recordVodDiagPlaylist,
+            trimDiagText,
+            setDiag: (v) => { tnsDiagEnabled = v; },
+            backdateSent: (ms) => { lastVodDiagSentAt -= ms; },
+            getState: () => ({ lastVodDiagCapture, lastAdVodDiagCapture })
+        };
+    `;
+    const wenv = new Function('__posted', workerSandbox)(posted);
+
+    assert(wenv.trimDiagText('abc', 10) === 'abc', 'trimDiagText : texte court inchangé');
+    const longTrim = wenv.trimDiagText('abcdef', 3);
+    assert(
+        longTrim.startsWith('abc') && longTrim.includes('texte tronqué'),
+        'trimDiagText : texte long tronqué avec marqueur'
+    );
+    assert(wenv.trimDiagText(longTrim, 3) === longTrim, 'trimDiagText : troncature idempotente (pas de double marqueur)');
+
+    const clean = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/clean1.ts',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/clean2.ts',
+        ''
+    ].join('\n');
+    const cleanInfo = wenv.collectVodPlaylistAdInfo(clean, 'https://euw32.playlist.ttvnw.net/v1/vod/clean');
+    assert(
+        cleanInfo.isMediaPlaylist === true && cleanInfo.hasAds === false && cleanInfo.segmentCount === 2,
+        'collectVodPlaylistAdInfo : playlist propre → aucun marqueur, 2 segments'
+    );
+
+    const ssai = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-12-17T00:00:00Z",X-TV-TWITCH-AD-URL="https://edge.ads.twitch.tv/ads"',
+        '#EXT-X-DATERANGE:ID="ad2",CLASS="twitch-maf-ad",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="ad3",CLASS="twitch-ad-quartile",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-17T00:00:00Z"',
+        '#EXT-X-CUE-OUT:30.000',
+        '#EXTINF:2.000,Amazon|12345',
+        'adrel.ts',
+        '#EXTINF:2.000,',
+        'https://ads.example/adsquared/seg.ts',
+        '#EXTINF:10.000,live',
+        'https://cdn.example/content1.ts',
+        '#EXT-X-CUE-IN',
+        '#EXT-X-TWITCH-PREFETCH:adrel.ts',
+        ''
+    ].join('\n');
+    const ssaiUrl = 'https://euw32.playlist.ttvnw.net/v1/vod/abc';
+    const ssaiInfo = wenv.collectVodPlaylistAdInfo(ssai, ssaiUrl);
+    assert(
+        ssaiInfo.hasAds === true &&
+            ssaiInfo.markerCounts.daterangeAds === 3 &&
+            ssaiInfo.markerCounts.cueOutIn === 2 &&
+            ssaiInfo.markerCounts.adAttrs === 1 &&
+            ssaiInfo.markerCounts.prefetch === 1 &&
+            ssaiInfo.markerCounts.adSegments === 2 &&
+            ssaiInfo.daterangeClasses['twitch-stitched-ad'] === 1 &&
+            ssaiInfo.markerLines.length === 5,
+        'collectVodPlaylistAdInfo : DATERANGE pub, CUE-OUT/IN, attributs, PREFETCH et segments pub comptés'
+    );
+    assert(
+        ssaiInfo.adSegments[0].title === 'Amazon|12345' &&
+            ssaiInfo.adSegments[0].uri === 'https://euw32.playlist.ttvnw.net/v1/vod/adrel.ts' &&
+            ssaiInfo.adSegments[0].reason === 'titre' &&
+            ssaiInfo.adSegments[1].uri === 'https://ads.example/adsquared/seg.ts' &&
+            ssaiInfo.adSegments[1].reason === 'uri',
+        'collectVodPlaylistAdInfo : segments pub listés (titre/URI, URI relative résolue)'
+    );
+    assert(
+        !ssaiInfo.adSegments.some((s) => s.uri.includes('content1.ts')),
+        'collectVodPlaylistAdInfo : segment de contenu non classé pub'
+    );
+    const master = '#EXTM3U\n#EXT-X-DATERANGE:ID="a",CLASS="twitch-stitched-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nchunked.m3u8\n';
+    const masterInfo = wenv.collectVodPlaylistAdInfo(master, 'https://usher.ttvnw.net/vod/x.m3u8');
+    assert(
+        masterInfo.isMediaPlaylist === false && masterInfo.hasAds === false && masterInfo.markerCounts.daterangeAds === 0,
+        'collectVodPlaylistAdInfo : master non analysé comme pub'
+    );
+
+    wenv.recordVodDiagPlaylist('https://euw32.playlist.ttvnw.net/v1/vod/clean', clean, clean);
+    assert(
+        posted.length === 0 &&
+            wenv.getState().lastVodDiagCapture &&
+            wenv.getState().lastVodDiagCapture.info.hasAds === false &&
+            wenv.getState().lastAdVodDiagCapture === null,
+        'recordVodDiagPlaylist : playlist propre mémorisée sans message'
+    );
+    const served = wenv.filterVodPlaylist(ssai, ssaiUrl);
+    wenv.recordVodDiagPlaylist(ssaiUrl, ssai, served);
+    assert(
+        posted.length === 1 && posted[0].key === 'VodDiagPlaylist',
+        'recordVodDiagPlaylist : message VodDiagPlaylist pour playlist avec pub'
+    );
+    const cap = posted[0].value;
+    assert(
+        cap.rawText === ssai &&
+            cap.servedText === served &&
+            cap.rawText.includes('twitch-stitched-ad') &&
+            !cap.servedText.includes('twitch-stitched-ad'),
+        'recordVodDiagPlaylist : playlist brute (marqueurs) et playlist servie (filtrée) capturées'
+    );
+    assert(
+        cap.url === ssaiUrl &&
+            cap.rawLength === ssai.length &&
+            cap.info.hasAds === true &&
+            cap.info.adSegments.length === 2 &&
+            cap.adsEnabled === true,
+        'recordVodDiagPlaylist : URL, taille, flags et analyse marqueurs jointes'
+    );
+    assert(
+        wenv.getState().lastAdVodDiagCapture && wenv.getState().lastAdVodDiagCapture.url === ssaiUrl,
+        'recordVodDiagPlaylist : dernière capture pub mémorisée pour snapshot'
+    );
+    wenv.recordVodDiagPlaylist('https://euw32.playlist.ttvnw.net/v1/vod/clean', clean, clean);
+    assert(
+        wenv.getState().lastVodDiagCapture.servedIdentical === true &&
+            wenv.getState().lastVodDiagCapture.servedText === '',
+        'recordVodDiagPlaylist : playlist servie identique au brut non dupliquée'
+    );
+    wenv.recordVodDiagPlaylist(ssaiUrl, ssai, served);
+    assert(posted.length === 1, 'recordVodDiagPlaylist : même playlist non re-postée');
+    const ssaiVariant = ssai + '\n#EXT-X-ENDLIST';
+    wenv.recordVodDiagPlaylist(ssaiUrl, ssaiVariant, served);
+    assert(posted.length === 1, 'recordVodDiagPlaylist : playlist glissante re-postée au maximum toutes les 4 s');
+    wenv.backdateSent(5000);
+    const ssaiVariant2 = ssai + '\n#EXT-X-ENDLIST\n#2';
+    wenv.recordVodDiagPlaylist(ssaiUrl, ssaiVariant2, served);
+    assert(
+        posted.length === 2 && posted[1].value.rawText === ssaiVariant2,
+        'recordVodDiagPlaylist : nouvelle capture pub re-postée après le délai de 4 s'
+    );
+    wenv.recordVodDiagPlaylist('https://euw32.playlist.ttvnw.net/v1/vod/clean', clean, clean);
+    assert(
+        posted.length === 2 &&
+            wenv.getState().lastVodDiagCapture.url.includes('/v1/vod/clean') &&
+            wenv.getState().lastAdVodDiagCapture.url === ssaiUrl,
+        'recordVodDiagPlaylist : playlist propre remplace la dernière capture, dernière pub conservée'
+    );
+    const huge = '#EXTM3U\n#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad"\n#EXTINF:2,live\nseg.ts\n#' + 'x'.repeat(400010);
+    wenv.recordVodDiagPlaylist('https://euw32.playlist.ttvnw.net/v1/vod/huge', huge, huge);
+    const hugeCap = posted[posted.length - 1].value;
+    assert(
+        posted.length === 3 &&
+            hugeCap.rawText.length < huge.length &&
+            hugeCap.rawText.includes('texte tronqué') &&
+            hugeCap.rawLength === huge.length,
+        'recordVodDiagPlaylist : texte brut trop long tronqué (400 000 caractères), taille réelle conservée'
+    );
+    wenv.setDiag(false);
+    wenv.recordVodDiagPlaylist(ssaiUrl, ssai, served);
+    assert(posted.length === 3, 'recordVodDiagPlaylist : diag OFF → aucune capture');
+
+    const pageFuncs = [
+        'trimDiagText',
+        'diagIsoNow',
+        'diagMarkerSummary',
+        'addDiagEvent',
+        'storeDiagPlaylist',
+        'logDiagPlaylistCapture',
+        'requestDiagSnapshot',
+        'collectDiagDomSnapshot',
+        'isDiagAdElementVisible',
+        'reportDiagAdUi',
+        'recordDiagAdRequest',
+        'handleVodDiagWorkerMessage',
+        'setDiagMode',
+        'buildDiagReport',
+        'formatDiagReport',
+        'clearDiagData',
+        'loadDiagData',
+        'saveDiagData'
+    ]
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const storage = {
+        data: {},
+        getItem(k) {
+            return this.data[k] !== undefined ? this.data[k] : null;
+        },
+        setItem(k, v) {
+            this.data[k] = String(v);
+        },
+        removeItem(k) {
+            delete this.data[k];
+        }
+    };
+    const logs = [];
+    const workerMsgs = [];
+    const doc = {
+        title: 'VOD test',
+        querySelectorAll: () => [],
+        getElementsByTagName: () => [],
+        createElement: () => ({ style: {}, focus() {}, select() {}, click() {}, remove() {} }),
+        body: { appendChild() {} }
+    };
+    const pageSandbox = `
+        const DIAG_MODE_KEY = 'twitchnosub-diag';
+        const DIAG_DATA_KEY = 'twitchnosub-diag-data';
+        const DIAG_MAX_PLAYLISTS = 4;
+        const DIAG_MAX_EVENTS = 80;
+        const DIAG_MAX_TEXT_LENGTH = 400000;
+        const DIAG_MAX_STORAGE_CHARS = 2000000;
+        let tnsAdsEnabled = true;
+        let tnsVodsEnabled = true;
+        let tnsDiagEnabled = true;
+        const ourScriptVersion = '1.1.13-test';
+        let diagState = { playlists: [], events: [], lastDomReportAt: {}, lastSnapshotRequestAt: 0 };
+        let playerForMonitoringBuffering = null;
+        const localStorage = __storage;
+        const location = { href: 'https://www.twitch.tv/videos/2959698980', pathname: '/videos/2959698980', search: '', hostname: 'www.twitch.tv' };
+        const navigator = { userAgent: 'TestUA' };
+        const document = __doc;
+        const console = { log: (...args) => __logs.push(args.join(' ')) };
+        const postTwitchWorkerMessage = (key, value) => __workerMsgs.push({ key, value });
+        ${pageFuncs}
+        return {
+            diagMarkerSummary,
+            storeDiagPlaylist,
+            handleVodDiagWorkerMessage,
+            setDiagMode,
+            buildDiagReport,
+            formatDiagReport,
+            isDiagAdElementVisible,
+            reportDiagAdUi,
+            recordDiagAdRequest,
+            clearDiagData,
+            loadDiagData,
+            saveDiagData,
+            getState: () => diagState,
+            isDiagEnabled: () => tnsDiagEnabled
+        };
+    `;
+    const penv = new Function('__storage', '__doc', '__logs', '__workerMsgs', pageSandbox)(
+        storage,
+        doc,
+        logs,
+        workerMsgs
+    );
+
+    assert(penv.diagMarkerSummary(null) === 'aucun marqueur connu', 'diagMarkerSummary : info absente');
+    assert(
+        penv.isDiagAdElementVisible(null) === false &&
+            penv.isDiagAdElementVisible({ className: 'stream-display-ad__wrapper stream-display-ad__wrapper-hidden' }) ===
+                false &&
+            penv.isDiagAdElementVisible({ className: 'stream-display-ad__wrapper' }) === true &&
+            penv.isDiagAdElementVisible({
+                className: '',
+                getBoundingClientRect: () => ({ width: 0, height: 0 })
+            }) === false,
+        'isDiagAdElementVisible : wrapper caché ou de taille nulle ignoré, élément visible accepté'
+    );
+    assert(
+        penv.diagMarkerSummary(ssaiInfo).includes('3 DATERANGE pub') &&
+            penv.diagMarkerSummary(ssaiInfo).includes('2 segment(s) pub'),
+        'diagMarkerSummary : compteurs marqueurs/segments résumés'
+    );
+
+    penv.setDiagMode(false);
+    assert(
+        penv.isDiagEnabled() === false &&
+            storage.data['twitchnosub-diag'] === 'false' &&
+            workerMsgs.some((m) => m.key === 'UpdateDiagMode' && m.value === false),
+        'setDiagMode(false) : flag localStorage + message UpdateDiagMode aux workers'
+    );
+    penv.setDiagMode(true);
+    assert(
+        penv.isDiagEnabled() === true &&
+            storage.data['twitchnosub-diag'] === 'true' &&
+            workerMsgs.some((m) => m.key === 'UpdateDiagMode' && m.value === true) &&
+            logs.some((l) => l.includes('Mode diagnostic VOD activé')),
+        'setDiagMode(true) : activation + log des commandes'
+    );
+
+    const cleanCreated = penv.storeDiagPlaylist({
+        url: 'https://euw32.playlist.ttvnw.net/v1/vod/clean',
+        rawText: clean,
+        servedText: clean,
+        info: cleanInfo
+    });
+    const cleanDup = penv.storeDiagPlaylist({
+        url: 'https://euw32.playlist.ttvnw.net/v1/vod/clean',
+        rawText: clean,
+        servedText: clean,
+        info: cleanInfo
+    });
+    assert(
+        !!cleanCreated && cleanDup === null && penv.getState().playlists.length === 1,
+        'storeDiagPlaylist : capture stockée puis doublon ignoré'
+    );
+    assert(
+        cleanCreated.servedIdentical === true && cleanCreated.servedText === '' && cleanCreated.rawText === clean,
+        'storeDiagPlaylist : playlist servie identique au brut → servedText vide + servedIdentical'
+    );
+    for (let i = 0; i < 5; i++) {
+        penv.storeDiagPlaylist({
+            url: 'https://euw32.playlist.ttvnw.net/v1/vod/x' + i,
+            rawText: clean + '\n#' + i,
+            servedText: clean,
+            info: cleanInfo
+        });
+    }
+    assert(penv.getState().playlists.length === 4, 'storeDiagPlaylist : 4 playlists max conservées');
+    penv.clearDiagData(true);
+
+    logs.length = 0;
+    workerMsgs.length = 0;
+    penv.getState().lastSnapshotRequestAt = 0;
+    penv.handleVodDiagWorkerMessage({
+        key: 'VodDiagPlaylist',
+        value: {
+            url: ssaiUrl,
+            rawText: ssai,
+            servedText: served,
+            rawLength: ssai.length,
+            adsEnabled: true,
+            info: ssaiInfo,
+            time: Date.now()
+        }
+    });
+    assert(
+        penv.getState().playlists.length === 1 &&
+            penv.getState().events.some((e) => e.type === 'playlist-ad' && e.details.url === ssaiUrl),
+        'handleVodDiagWorkerMessage : VodDiagPlaylist stockée + événement playlist-ad'
+    );
+    assert(
+        penv.getState().playlists[0].servedIdentical === false &&
+            penv.getState().playlists[0].servedText === served &&
+            penv.getState().playlists[0].servedText !== penv.getState().playlists[0].rawText,
+        'storeDiagPlaylist : playlist servie différente (filtrée) conservée séparément'
+    );
+    assert(
+        logs.some((l) => l.includes('DIAGNOSTIC') && l.includes('pub dans la playlist VOD') && l.includes('DATERANGE pub')) &&
+            logs.some((l) => l.includes('Playlist VOD brute') && l.includes('twitch-stitched-ad')) &&
+            logs.some((l) => l.includes('Playlist VOD servie au player')),
+        'handleVodDiagWorkerMessage : playlist brute, marqueurs et playlist servie logués'
+    );
+    const logsBeforeDup = logs.length;
+    penv.handleVodDiagWorkerMessage({
+        key: 'VodDiagPlaylist',
+        value: { url: ssaiUrl, rawText: ssai, servedText: served, info: ssaiInfo, time: Date.now() }
+    });
+    assert(logs.length === logsBeforeDup, 'handleVodDiagWorkerMessage : même playlist non re-loguée');
+
+    logs.length = 0;
+    penv.handleVodDiagWorkerMessage({
+        key: 'VodDiagAdRequest',
+        value: { url: 'https://abc.media-amazon.com/ad.mp4', transport: 'fetch', time: Date.now() }
+    });
+    assert(
+        penv.getState().events.some(
+            (e) => e.type === 'ad-request' && e.details.transport === 'worker fetch' && e.details.host === 'abc.media-amazon.com'
+        ) && logs.some((l) => l.includes('requête pub bloquée (worker fetch)')),
+        'handleVodDiagWorkerMessage : VodDiagAdRequest → événement ad-request + log'
+    );
+    const evCount = penv.getState().events.length;
+    penv.recordDiagAdRequest('https://abc.media-amazon.com/ad.mp4', 'worker fetch');
+    assert(penv.getState().events.length === evCount, 'recordDiagAdRequest : requête identique dédupliquée (2 s)');
+    penv.recordDiagAdRequest('https://edge.ads.twitch.tv/ads?bp=preroll', 'fetch');
+    assert(
+        penv.getState().events.some(
+            (e) => e.type === 'ad-request' && e.details.host === 'edge.ads.twitch.tv' && e.details.transport === 'fetch'
+        ),
+        'recordDiagAdRequest : requête pub page → événement ad-request'
+    );
+
+    penv.clearDiagData(true);
+    logs.length = 0;
+    workerMsgs.length = 0;
+    penv.getState().lastSnapshotRequestAt = 0;
+    penv.handleVodDiagWorkerMessage({
+        key: 'VodDiagSnapshot',
+        value: {
+            latest: {
+                url: 'https://euw32.playlist.ttvnw.net/v1/vod/clean2',
+                rawText: clean,
+                servedText: clean,
+                info: cleanInfo,
+                time: Date.now()
+            },
+            lastAd: { url: ssaiUrl, rawText: ssai, servedText: served, info: ssaiInfo, time: Date.now() }
+        }
+    });
+    assert(
+        penv.getState().playlists.some((p) => p.url === 'https://euw32.playlist.ttvnw.net/v1/vod/clean2' && p.info.hasAds === false) &&
+            penv.getState().events.some((e) => e.type === 'playlist-snapshot'),
+        'handleVodDiagWorkerMessage : VodDiagSnapshot stocke playlist courante + dernière pub'
+    );
+    assert(
+        logs.some((l) => l.includes('snapshot après pub') && l.includes('pub dans la playlist VOD')) &&
+            logs.filter((l) => l.includes('Playlist VOD brute')).length === 2,
+        'handleVodDiagWorkerMessage : snapshot pub → playlists pub et courante loguées (brut)'
+    );
+    assert(
+        logs.some((l) => l.includes('Playlist VOD brute') && l.includes('twitch-stitched-ad')) &&
+            logs.some((l) => l.includes('Playlist VOD brute') && l.includes('clean1.ts')),
+        'handleVodDiagWorkerMessage : playlist brute avec pub ET playlist brute courante loguées'
+    );
+
+    logs.length = 0;
+    workerMsgs.length = 0;
+    penv.getState().lastSnapshotRequestAt = 0;
+    penv.reportDiagAdUi('ui', '[data-a-target="video-ad-label"]');
+    assert(
+        penv.getState().events.some((e) => e.type === 'dom-ad-ui' && e.details.page === '/videos/2959698980') &&
+            logs.some((l) => l.includes('pub affichée dans le player (ui)')),
+        'reportDiagAdUi : UI pub → événement dom-ad-ui + instantané DOM/player'
+    );
+    assert(workerMsgs.some((m) => m.key === 'RequestDiagSnapshot'), 'reportDiagAdUi : snapshot demandé aux workers');
+    const domEvents = penv.getState().events.filter((e) => e.type === 'dom-ad-ui').length;
+    penv.reportDiagAdUi('ui', '[data-a-target="video-ad-label"]');
+    assert(
+        penv.getState().events.filter((e) => e.type === 'dom-ad-ui').length === domEvents,
+        'reportDiagAdUi : même type throttlé (1,5 s)'
+    );
+
+    const report = penv.buildDiagReport();
+    assert(
+        report.tool === 'TwVodNoAdsJCed' &&
+            report.version === '1.1.13-test' &&
+            report.flags.diagEnabled === true &&
+            Array.isArray(report.playlists) &&
+            Array.isArray(report.events),
+        'buildDiagReport : version, flags, playlists et événements inclus'
+    );
+    const json = penv.formatDiagReport(report);
+    let parsed = null;
+    try {
+        parsed = JSON.parse(json);
+    } catch (e) {}
+    assert(parsed && parsed.playlists.length >= 1 && parsed.events.length >= 1, 'formatDiagReport : JSON valide avec les captures');
+
+    penv.saveDiagData();
+    const savedDiagJson = storage.data['twitchnosub-diag-data'];
+    assert(
+        typeof savedDiagJson === 'string' && savedDiagJson.includes('playlists'),
+        'saveDiagData : rapport persisté dans localStorage'
+    );
+    penv.clearDiagData(true);
+    assert(
+        penv.getState().playlists.length === 0 && storage.data['twitchnosub-diag-data'] === undefined,
+        'clearDiagData : mémoire et localStorage vidés'
+    );
+    storage.data['twitchnosub-diag-data'] = savedDiagJson;
+    penv.loadDiagData();
+    assert(
+        penv.getState().playlists.length >= 1 && penv.getState().events.length >= 1,
+        'loadDiagData : captures restaurées depuis localStorage (reload)'
+    );
+
+    assert(
+        SCRIPT_SRC.includes('window.tnsDiag = {') &&
+            SCRIPT_SRC.includes('enable: function') &&
+            SCRIPT_SRC.includes('copy: copyDiagReport') &&
+            SCRIPT_SRC.includes('download: downloadDiagReport'),
+        'API console window.tnsDiag exposée (enable/disable/copy/download/report/snapshot/clear)'
+    );
+    const filterSrc = extractFunction(SCRIPT_SRC, 'filterVodPlaylist');
+    const collectSrc = extractFunction(SCRIPT_SRC, 'collectVodPlaylistAdInfo');
+    const scanSrc = extractFunction(SCRIPT_SRC, 'scanVodPlaylist');
+    assert(
+        filterSrc.includes('scanVodPlaylist(') &&
+            collectSrc.includes('scanVodPlaylist(') &&
+            !collectSrc.includes('isVodAdTitle(') &&
+            !filterSrc.includes('isVodAdTitle(') &&
+            scanSrc.includes('isVodAdDaterangeLine(') &&
+            scanSrc.includes('isVodAdTitle(') &&
+            scanSrc.includes('isVodAdUri('),
+        'analyse fusionnée : filterVodPlaylist et collectVodPlaylistAdInfo délèguent tous deux à scanVodPlaylist'
+    );
+    assert(
+        SCRIPT_SRC.includes("e.data.key == 'VodDiagPlaylist'") &&
+            SCRIPT_SRC.includes('RequestDiagSnapshot') &&
+            SCRIPT_SRC.includes('UpdateDiagMode'),
+        'protocole worker diagnostic présent (VodDiagPlaylist, RequestDiagSnapshot, UpdateDiagMode)'
+    );
+
+    const copyFuncs = ['diagIsoNow', 'buildDiagReport', 'formatDiagReport', 'copyTextWithFallback', 'copyDiagReport']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const makeCopyEnv = (mode) => {
+        const state = { copied: '', execCalls: 0 };
+        const copyLogs = [];
+        const clipboardExpr =
+            mode === 'ok'
+                ? "{ userAgent: 'UA', clipboard: { writeText: (t) => { __state.copied = t; return Promise.resolve(); } } }"
+                : mode === 'reject'
+                  ? "{ userAgent: 'UA', clipboard: { writeText: () => Promise.reject(new Error('denied')) } }"
+                  : "{ userAgent: 'UA', clipboard: null }";
+        const sandbox = `
+            const diagState = { playlists: [{ url: 'https://euw32.playlist.ttvnw.net/v1/vod/t', rawText: '#EXTM3U' }], events: [] };
+            const ourScriptVersion = '1.1.13-test';
+            const location = { href: 'https://www.twitch.tv/videos/1' };
+            const navigator = ${clipboardExpr};
+            const tnsAdsEnabled = true;
+            const tnsVodsEnabled = true;
+            const tnsDiagEnabled = true;
+            const console = { log: (...args) => __logs.push(args.join(' ')) };
+            const document = {
+                createElement: () => ({ style: {}, value: '', focus() {}, select() {}, click() {}, remove() {} }),
+                body: { appendChild() {} },
+                execCommand: () => { __state.execCalls++; return ${mode === 'textexec' ? 'true' : 'false'}; }
+            };
+            let downloadCalls = 0;
+            function downloadDiagReport() { downloadCalls++; return true; }
+            ${copyFuncs}
+            return { copyDiagReport, copyTextWithFallback, getDownloadCalls: () => downloadCalls };
+        `;
+        const env = new Function('__state', '__logs', sandbox)(state, copyLogs);
+        return { env, state, copyLogs };
+    };
+    const copyOk = makeCopyEnv('ok');
+    const copyOkRes = await copyOk.env.copyDiagReport();
+    assert(
+        copyOkRes === true &&
+            copyOk.state.copied.includes('"tool": "TwVodNoAdsJCed"') &&
+            copyOk.state.copied.includes('https://euw32.playlist.ttvnw.net/v1/vod/t') &&
+            copyOk.copyLogs.some((l) => l.includes('copié dans le presse-papiers')) &&
+            copyOk.env.getDownloadCalls() === 0,
+        'copyDiagReport : presse-papiers OK → rapport JSON copié, pas de téléchargement'
+    );
+    const copyReject = makeCopyEnv('reject');
+    const copyRejectRes = await copyReject.env.copyDiagReport();
+    assert(
+        copyRejectRes === false &&
+            copyReject.env.getDownloadCalls() === 1 &&
+            copyReject.copyLogs.some((l) => l.includes('Copie impossible') && l.includes('téléchargement')) &&
+            !copyReject.copyLogs.some((l) => l.includes('"playlists"')),
+        'copyDiagReport : presse-papiers refusé → téléchargement du rapport à la place (pas de dump géant)'
+    );
+    const copyNoClipboard = makeCopyEnv('null');
+    const copyNullRes = await copyNoClipboard.env.copyDiagReport();
+    assert(
+        copyNullRes === false && copyNoClipboard.state.execCalls === 1 && copyNoClipboard.env.getDownloadCalls() === 1,
+        'copyDiagReport : sans navigator.clipboard + execCommand KO → téléchargement de secours'
+    );
+    const copyExec = makeCopyEnv('textexec');
+    const copyExecRes = await copyExec.env.copyDiagReport();
+    assert(
+        copyExecRes === true && copyExec.state.execCalls === 1 && copyExec.env.getDownloadCalls() === 0,
+        'copyDiagReport : fallback textarea + execCommand OK → copie réussie'
+    );
+
+    const dlFuncs = ['diagIsoNow', 'buildDiagReport', 'formatDiagReport', 'downloadDiagReport']
+        .map((name) => extractFunction(SCRIPT_SRC, name))
+        .join('\n');
+    const dlState = { blobText: '', clicked: [], revoked: 0 };
+    const dlLogs = [];
+    const dlSandbox = `
+        const diagState = { playlists: [], events: [] };
+        const ourScriptVersion = '1.1.13-test';
+        const location = { href: 'https://www.twitch.tv/videos/1' };
+        const navigator = { userAgent: 'UA' };
+        const tnsAdsEnabled = true;
+        const tnsVodsEnabled = true;
+        const tnsDiagEnabled = true;
+        const console = { log: (...args) => __logs.push(args.join(' ')) };
+        function Blob(parts) { __state.blobText = parts.join(''); }
+        const URL = { createObjectURL: () => 'blob:diag', revokeObjectURL: () => { __state.revoked++; } };
+        const document = {
+            createElement: () => ({ href: '', download: '', style: {}, click() { __state.clicked.push(this.download); }, remove() {} }),
+            body: { appendChild() {} }
+        };
+        const setTimeout = (fn) => { fn(); return 1; };
+        ${dlFuncs}
+        return { downloadDiagReport };
+    `;
+    const dlEnv = new Function('__state', '__logs', dlSandbox)(dlState, dlLogs);
+    const dlRes = dlEnv.downloadDiagReport();
+    assert(
+        dlRes === true &&
+            /^twvodnoadsjced-diag-\d{8}-\d{6}\.json$/.test(dlState.clicked[0] || '') &&
+            dlState.blobText.includes('"tool": "TwVodNoAdsJCed"') &&
+            dlState.revoked === 1 &&
+            dlLogs.some((l) => l.includes('Rapport diagnostic téléchargé')),
+        'downloadDiagReport : fichier JSON téléchargé avec nom horodaté + URL révoquée'
+    );
 }
 
 // ─── Lancement ───
@@ -1773,6 +2598,7 @@ function testVodPlaylistFiltering() {
     testRemoveAdSlotMarkers();
     testHideTwitchAdOverlays();
     testVodPlaylistFiltering();
+    await testVodDiagMode();
     await testHookFetch();
     await testVodAdHooks();
     await testProcessM3U8AdBlockedFlag();

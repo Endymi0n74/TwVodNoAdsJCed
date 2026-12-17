@@ -4,7 +4,8 @@
          PlayerReloadMinimalRequestsPlayerIndex, BackupPlayerTypes, FallbackPlayerType,
          ForceAccessTokenPlayerType, V2API, getAccessToken, realFetch, gqlRequestWithRetry,
          parseAttributes, getServerTimeFromM3u8, replaceServerTimeInM3u8, AdSegmentCache,
-         AllSegmentsAreAdSegments */
+         AllSegmentsAreAdSegments, tnsAdsEnabled, tnsDiagEnabled, lastVodDiagCapture,
+         lastAdVodDiagCapture, lastVodDiagSentKey, lastVodDiagSentAt */
 
 /**
  * Supprime les segments publicitaires d'un playlist m3u8.
@@ -158,19 +159,222 @@ function isVodMediaPlaylistUrl(url) {
 }
 
 /**
- * Filtre un playlist média de VOD (replay) contre les pubs Twitch.
+ * Indique si une ligne `#EXT-X-DATERANGE` est un marqueur publicitaire Twitch.
+ *
+ * @param {string} line - Ligne du playlist
+ * @returns {boolean} true si marqueur pub (stitched, quartile, maf, X-TV-TWITCH-AD)
+ */
+function isVodAdDaterangeLine(line) {
+    return /CLASS="(?:twitch-stitched-ad|twitch-stitched[^"]*|twitch-ad-quartile|twitch-maf-ad)"|X-TV-TWITCH-AD/i.test(
+        line
+    );
+}
+
+/**
+ * Indique si un titre de segment `#EXTINF` désigne une pub VOD
+ * (Amazon, DCM, FT, titre numérique, stitched).
+ *
+ * @param {string} title - Titre du segment (après la virgule)
+ * @returns {boolean} true si le titre est un titre pub connu
+ */
+function isVodAdTitle(title) {
+    return /^(?:Amazon|DCM|FT\||stitched)/i.test(title) || /^\d{6,}$/.test(title);
+}
+
+/**
+ * Indique si l'URI d'un segment désigne une pub VOD (adsquared, 404, processing).
+ *
+ * @param {string} uri - URI du segment
+ * @returns {boolean} true si l'URI correspond à un segment pub
+ */
+function isVodAdUri(uri) {
+    return /\/adsquared\/|\/_404\/|\/processing/i.test(uri);
+}
+
+/**
+ * Analyse un playlist média de VOD en une seule passe (filtre + diagnostic).
+ *
+ * Fonction unique partagée par filterVodPlaylist (qui applique le filtre et
+ * remplit AdSegmentCache) et collectVodPlaylistAdInfo (diagnostic, sans effet
+ * de bord) : les critères des marqueurs et segments pub ne sont définis qu'ici,
+ * le diagnostic ne peut donc pas diverger du filtre.
  *
  * Les VOD récentes sont servies par des playlists IVS `/v1/vod/...` que
- * `processM3U8` (prévu pour le live) ne traite pas. Ce filtre dédié :
+ * `processM3U8` (prévu pour le live) ne traite pas. L'analyse :
+ * - repère les marqueurs pub `#EXT-X-DATERANGE` (twitch-stitched-ad,
+ *   twitch-maf-ad, twitch-ad-quartile, X-TV-TWITCH-AD-*) et `#EXT-X-CUE-OUT`/`CUE-IN` ;
+ * - neutralise les attributs `X-TV-TWITCH-AD-*-URL` ;
+ * - repère les segments pub (titres `Amazon|…`, `DCM|…`, `FT|…`, numériques,
+ *   segments `/adsquared/`, `/_404/`, `/processing`, ou titre non `live`
+ *   lorsqu'un marqueur `twitch-stitched` / `EXT-X-CUE-OUT` est présent) ;
+ * - compte marqueurs, segments et classes DATERANGE pour le diagnostic.
+ *
+ * Ne référence que des variables disponibles dans le blob Worker.
+ *
+ * @param {string} textStr - Contenu du playlist m3u8
+ * @param {string} [playlistUrl] - URL du playlist (pour résoudre les URLs relatives)
+ * @param {boolean} [applyToCache=false] - true = ajoute les segments pub à AdSegmentCache (filtre)
+ * @returns {{text: string, info: Object, modified: boolean, hasAdSegments: boolean, removedMarkers: number, newAdSegments: number}} Playlist filtré, résumé diagnostic et compteurs
+ */
+function scanVodPlaylist(textStr, playlistUrl, applyToCache) {
+    const info = {
+        isMediaPlaylist: false,
+        hasAds: false,
+        totalLines: 0,
+        segmentCount: 0,
+        flags: {
+            hasMafMarker: false,
+            hasAdAttrs: false,
+            hasStitchedMarker: false,
+            hasExplicitAdTitle: false,
+            hasAdUriPattern: false
+        },
+        markerCounts: { daterangeAds: 0, cueOutIn: 0, adAttrs: 0, prefetch: 0, adSegments: 0 },
+        daterangeClasses: {},
+        markerLines: [],
+        adSegments: [],
+        signature: ''
+    };
+    const result = {
+        text: textStr,
+        info: info,
+        modified: false,
+        hasAdSegments: false,
+        removedMarkers: 0,
+        newAdSegments: 0
+    };
+    if (typeof textStr !== 'string' || !textStr) return result;
+    const lines = textStr.replaceAll('\r', '').split('\n');
+    info.totalLines = lines.length;
+    info.isMediaPlaylist = textStr.includes('#EXTINF:') && !textStr.includes('#EXT-X-STREAM-INF');
+    if (!info.isMediaPlaylist) return result;
+    // Seul critère évalué avant la boucle (il classe les titres non « live » ; même règle pour le filtre et le diagnostic).
+    // Les autres flags sont dérivés des détections de la boucle (helpers isVodAdTitle/isVodAdUri et lignes vues).
+    const adBreakMarked = /twitch-stitched|EXT-X-CUE-OUT/i.test(textStr);
+    info.flags.hasStitchedMarker = adBreakMarked;
+    const addMarkerLine = function (line) {
+        if (info.markerLines.length < 30) info.markerLines.push(line.slice(0, 400));
+    };
+    const out = [];
+    const newAdUrl = 'https://twitch.tv';
+    for (let i = 0; i < lines.length; i++) {
+        const rawLine = lines[i];
+        const hasAdAttr = rawLine.includes('X-TV-TWITCH-AD');
+        const line = hasAdAttr
+            ? rawLine
+                  .replaceAll(/(X-TV-TWITCH-AD(?:-[A-Z]+)*-URLS?=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
+                  .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
+            : rawLine;
+        if (rawLine.includes('twitch-maf-ad')) info.flags.hasMafMarker = true;
+        if (hasAdAttr) {
+            info.flags.hasAdAttrs = true;
+            info.markerCounts.adAttrs++;
+            if (!rawLine.startsWith('#EXT-X-DATERANGE:')) addMarkerLine(rawLine);
+        }
+        if (line.startsWith('#EXT-X-DATERANGE:') && isVodAdDaterangeLine(line)) {
+            info.markerCounts.daterangeAds++;
+            const classMatch = /CLASS="([^"]+)"/.exec(rawLine);
+            const cls = classMatch ? classMatch[1] : '(sans classe)';
+            info.daterangeClasses[cls] = (info.daterangeClasses[cls] || 0) + 1;
+            addMarkerLine(rawLine);
+            result.removedMarkers++;
+            continue;
+        }
+        if (/^#EXT-X-CUE-(?:OUT|IN)\b/i.test(line)) {
+            info.markerCounts.cueOutIn++;
+            addMarkerLine(rawLine);
+            result.removedMarkers++;
+            continue;
+        }
+        if (rawLine.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+            info.markerCounts.prefetch++;
+        }
+        if (line.startsWith('#EXTINF')) {
+            info.segmentCount++;
+            const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+            const uri = nextLine.trim();
+            const commaIdx = line.indexOf(',');
+            const title = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
+            const isAdTitle = isVodAdTitle(title);
+            const isAdUri = isVodAdUri(uri);
+            const isAd = isAdTitle || isAdUri || (adBreakMarked && title !== '' && !/^live\b/i.test(title));
+            if (isAd) {
+                result.hasAdSegments = true;
+                if (isAdTitle) info.flags.hasExplicitAdTitle = true;
+                if (isAdUri) info.flags.hasAdUriPattern = true;
+                info.markerCounts.adSegments++;
+                let resolvedUri = uri;
+                if (uri && playlistUrl && !/^https?:\/\//i.test(uri)) {
+                    try {
+                        resolvedUri = new URL(uri, playlistUrl).href;
+                    } catch (err) {
+                        resolvedUri = uri;
+                    }
+                }
+                if (info.adSegments.length < 40) {
+                    info.adSegments.push({
+                        title: title.slice(0, 120),
+                        uri: resolvedUri.slice(0, 500),
+                        reason: isAdTitle ? 'titre' : isAdUri ? 'uri' : 'titre-non-live'
+                    });
+                }
+                if (applyToCache && uri && uri.charAt(0) !== '#') {
+                    let cacheUrl = uri;
+                    if (!/^https?:\/\//i.test(uri) && playlistUrl) {
+                        try {
+                            cacheUrl = new URL(uri, playlistUrl).href;
+                        } catch (err) {
+                            cacheUrl = uri;
+                        }
+                    }
+                    if (!AdSegmentCache.has(cacheUrl) && !AdSegmentCache.has(uri)) {
+                        result.newAdSegments++;
+                    }
+                    AdSegmentCache.set(cacheUrl, Date.now());
+                    if (cacheUrl !== uri) AdSegmentCache.set(uri, Date.now());
+                }
+            }
+        }
+        out.push(line);
+    }
+    info.hasAds = !!(
+        info.markerCounts.daterangeAds ||
+        info.markerCounts.cueOutIn ||
+        info.markerCounts.adAttrs ||
+        info.markerCounts.adSegments
+    );
+    info.signature = [
+        info.totalLines,
+        info.segmentCount,
+        info.markerCounts.daterangeAds,
+        info.markerCounts.cueOutIn,
+        info.markerCounts.adAttrs,
+        info.markerCounts.adSegments,
+        info.flags.hasStitchedMarker ? 1 : 0,
+        info.flags.hasMafMarker ? 1 : 0
+    ].join(':');
+    result.modified = result.hasAdSegments || result.removedMarkers > 0;
+    if (result.modified) {
+        let filteredText = out.join('\n');
+        if (result.hasAdSegments) {
+            filteredText = filteredText.replace(/^#EXT-X-TWITCH-PREFETCH:[^\r\n]*$/gm, '');
+        }
+        result.text = filteredText;
+    }
+    return result;
+}
+
+/**
+ * Filtre un playlist média de VOD (replay) contre les pubs Twitch.
+ *
+ * S'appuie sur scanVodPlaylist (analyse unique partagée avec le diagnostic) :
  * - retire les marqueurs pub `#EXT-X-DATERANGE` (twitch-stitched-ad,
- *   twitch-maf-ad, twitch-ad-quartile, X-TV-TWITCH-AD-*) et `#EXT-X-CUE-OUT`,
+ *   twitch-maf-ad, twitch-ad-quartile, X-TV-TWITCH-AD-*) et `#EXT-X-CUE-OUT`/`CUE-IN`,
  *   ce qui empêche le player IVS d'afficher son UI pub et de déclencher une
  *   coupure CSAI à partir des marqueurs du playlist ;
  * - neutralise les attributs `X-TV-TWITCH-AD-*-URL` restants ;
- * - repère les segments pub (titres `Amazon|…`, `DCM|…`, `FT|…`, numériques,
- *   segments `/adsquared/`, `/_404/`, `/processing`, ou titre non `live`
- *   lorsqu'un marqueur `twitch-stitched` / `EXT-X-CUE-OUT` est présent), les ajoute à AdSegmentCache (le hook
- *   fetch renvoie alors un MP4 vide à leur place) et vide les lignes PREFETCH ;
+ * - ajoute les segments pub à AdSegmentCache (le hook fetch renvoie alors un
+ *   MP4 vide à leur place) et vide les lignes PREFETCH ;
  * - laisse intactes les playlists sans marqueur (cas normal) et les masters.
  *
  * Ne référence que des variables disponibles dans le blob Worker.
@@ -181,81 +385,90 @@ function isVodMediaPlaylistUrl(url) {
  */
 function filterVodPlaylist(textStr, playlistUrl) {
     if (typeof textStr !== 'string' || !textStr) return textStr;
-    const hasMafMarker = textStr.includes('twitch-maf-ad');
-    const hasAdAttrs = textStr.includes('X-TV-TWITCH-AD');
-    const hasStitchedMarker = /twitch-stitched|EXT-X-CUE-OUT/i.test(textStr);
-    const hasExplicitAdTitle = /,\s*(?:Amazon\||DCM\||FT\||stitched)/i.test(textStr) || /,\s*\d{6,}\s*$/m.test(textStr);
-    const hasAdUriPattern = /\/adsquared\/|\/_404\/|\/processing/i.test(textStr);
-    if (!hasMafMarker && !hasAdAttrs && !hasStitchedMarker && !hasExplicitAdTitle && !hasAdUriPattern) {
-        return textStr;
+    const scan = scanVodPlaylist(textStr, playlistUrl, true);
+    if (!scan.modified) return textStr;
+    if (scan.newAdSegments > 0) {
+        console.log(
+            '[TwVodNoAdsJCed] Pub VOD (m3u8) bloquée — ' + scan.newAdSegments + ' segment(s) pub neutralisé(s)'
+        );
     }
-    if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) {
-        return textStr;
+    return scan.text;
+}
+
+/**
+ * Tronque un texte capturé pour le mode diagnostic.
+ *
+ * @param {string} text - Texte à capturer
+ * @param {number} [maxLength=400000] - Taille maximale conservée
+ * @returns {string} Texte (tronqué avec un marqueur si trop long)
+ */
+function trimDiagText(text, maxLength) {
+    if (typeof text !== 'string') return '';
+    const limit = maxLength || 400000;
+    if (text.length <= limit) return text;
+    if (text.indexOf('\n# [diagnostic] texte tronqué') !== -1) return text;
+    return text.slice(0, limit) + '\n# [diagnostic] texte tronqué (' + text.length + ' caractères au total)';
+}
+
+/**
+ * Analyse un playlist VOD pour le mode diagnostic : marqueurs pub, segments
+ * pub et classes DATERANGE. Simple lecture du résultat de scanVodPlaylist
+ * (mêmes critères que filterVodPlaylist, sans modifier le playlist ni le cache).
+ *
+ * @param {string} textStr - Contenu du playlist m3u8
+ * @param {string} [playlistUrl] - URL du playlist (résolution des URIs relatives)
+ * @returns {Object} Résumé { isMediaPlaylist, hasAds, totalLines, segmentCount, flags, markerCounts, daterangeClasses, markerLines, adSegments, signature }
+ */
+function collectVodPlaylistAdInfo(textStr, playlistUrl) {
+    return scanVodPlaylist(textStr, playlistUrl, false).info;
+}
+
+/**
+ * Enregistre une playlist média VOD pour le mode diagnostic et prévient la
+ * page si elle contient des marqueurs pub (message VodDiagPlaylist).
+ *
+ * Les variables `lastVodDiag*` sont déclarées dans le blob Worker
+ * (worker-utils.js).
+ *
+ * @param {string} playlistUrl - URL du playlist
+ * @param {string} rawText - Playlist brut servi par Twitch
+ * @param {string} servedText - Playlist servi au player (après filtre)
+ * @returns {void}
+ */
+function recordVodDiagPlaylist(playlistUrl, rawText, servedText) {
+    if (!tnsDiagEnabled || typeof rawText !== 'string') return;
+    const info = collectVodPlaylistAdInfo(rawText, playlistUrl);
+    const servedIdentical = servedText === rawText;
+    const capture = {
+        url: playlistUrl,
+        time: Date.now(),
+        iso: new Date().toISOString(),
+        rawText: trimDiagText(rawText),
+        servedText: servedIdentical ? '' : trimDiagText(servedText),
+        servedIdentical: servedIdentical,
+        rawLength: rawText.length,
+        servedLength: typeof servedText === 'string' ? servedText.length : 0,
+        adsEnabled: tnsAdsEnabled,
+        info: info
+    };
+    if (
+        lastVodDiagCapture &&
+        lastVodDiagCapture.url === playlistUrl &&
+        lastVodDiagCapture.rawText === capture.rawText
+    ) {
+        return;
     }
-    const adBreakMarked = hasStitchedMarker;
-    const lines = textStr.replaceAll('\r', '').split('\n');
-    const out = [];
-    let hasAdSegments = false;
-    let newAdSegments = 0;
-    let removedMarkers = 0;
-    const newAdUrl = 'https://twitch.tv';
-    for (let i = 0; i < lines.length; i++) {
-        let line = lines[i];
-        line = line
-            .replaceAll(/(X-TV-TWITCH-AD(?:-[A-Z]+)*-URLS?=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
-            .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
-        if (line.startsWith('#EXT-X-DATERANGE:')) {
-            if (
-                /CLASS="(?:twitch-stitched-ad|twitch-stitched[^"]*|twitch-ad-quartile|twitch-maf-ad)"|X-TV-TWITCH-AD/i.test(
-                    line
-                )
-            ) {
-                removedMarkers++;
-                continue;
-            }
-        }
-        if (/^#EXT-X-CUE-(?:OUT|IN)\b/i.test(line)) {
-            removedMarkers++;
-            continue;
-        }
-        if (line.startsWith('#EXTINF')) {
-            const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-            const uri = nextLine.trim();
-            const commaIdx = line.indexOf(',');
-            const title = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
-            const isAdTitle = /^(?:Amazon|DCM|FT\||stitched)/i.test(title) || /^\d{6,}$/.test(title);
-            const isAdUri = /\/adsquared\/|\/_404\/|\/processing/i.test(uri);
-            const isAd = isAdTitle || isAdUri || (adBreakMarked && title !== '' && !/^live\b/i.test(title));
-            if (isAd) {
-                hasAdSegments = true;
-                if (uri && uri.charAt(0) !== '#') {
-                    let cacheUrl = uri;
-                    if (!/^https?:\/\//i.test(uri) && playlistUrl) {
-                        try {
-                            cacheUrl = new URL(uri, playlistUrl).href;
-                        } catch (err) {
-                            cacheUrl = uri;
-                        }
-                    }
-                    if (!AdSegmentCache.has(cacheUrl) && !AdSegmentCache.has(uri)) {
-                        newAdSegments++;
-                    }
-                    AdSegmentCache.set(cacheUrl, Date.now());
-                    if (cacheUrl !== uri) AdSegmentCache.set(uri, Date.now());
-                }
-            }
-        }
-        out.push(line);
-    }
-    if (!hasAdSegments && removedMarkers === 0) return textStr;
-    let result = out.join('\n');
-    if (hasAdSegments) {
-        result = result.replace(/^#EXT-X-TWITCH-PREFETCH:[^\r\n]*$/gm, '');
-    }
-    if (newAdSegments > 0) {
-        console.log('[TwVodNoAdsJCed] Pub VOD (m3u8) bloquée — ' + newAdSegments + ' segment(s) pub neutralisé(s)');
-    }
-    return result;
+    lastVodDiagCapture = capture;
+    if (!info.hasAds) return;
+    lastAdVodDiagCapture = capture;
+    const now = Date.now();
+    const key = playlistUrl + '|' + info.signature;
+    const samePlaylist = lastVodDiagSentKey.indexOf(playlistUrl + '|') === 0;
+    if (lastVodDiagSentKey === key && now - lastVodDiagSentAt < 10000) return;
+    if (samePlaylist && now - lastVodDiagSentAt < 4000) return;
+    lastVodDiagSentKey = key;
+    lastVodDiagSentAt = now;
+    postMessage({ key: 'VodDiagPlaylist', value: capture });
 }
 
 /**

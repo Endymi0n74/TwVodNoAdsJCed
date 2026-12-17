@@ -52,6 +52,13 @@ let tnsVodsEnabled = localStorage.getItem('twitchnosub-vods') !== 'false';
 let isEnabled = localStorage.getItem('twitchnosub-enabled') !== 'false';
 
 /**
+ * Mode diagnostic VOD (capture des playlists VOD et marqueurs pub).
+ * Activé via le panneau stats ou `tnsDiag.enable()` ; persisté dans localStorage.
+ * @type {boolean}
+ */
+let tnsDiagEnabled = localStorage.getItem('twitchnosub-diag') === 'true';
+
+/**
  * Référence au player pour la surveillance du buffering.
  * @type {Object|null}
  */

@@ -5,7 +5,7 @@
          PlayerBufferingPrerollCheckEnabled, PlayerBufferingPrerollCheckOffset,
          updateAdblockBanner, postTwitchWorkerMessage, playerBufferState,
          monitorPlayerBuffering, isActivelyStrippingAds, doTwitchPlayerTask,
-         playerForMonitoringBuffering */
+         playerForMonitoringBuffering, tnsDiagEnabled, reportDiagAdUi, isDiagAdElementVisible */
 
 /**
  * Récupère l'instance du player Twitch et son état React en parcourant l'arbre React.
@@ -251,6 +251,9 @@ function hideTwitchAdOverlays() {
             const els = document.querySelectorAll(adUiSelectors[i]);
             for (let j = 0; j < els.length; j++) {
                 if (els[j].style && els[j].style.display !== 'none') {
+                    if (tnsDiagEnabled && isDiagAdElementVisible(els[j])) {
+                        reportDiagAdUi('ui', adUiSelectors[i]);
+                    }
                     els[j].style.setProperty('display', 'none', 'important');
                 }
             }
@@ -260,7 +263,10 @@ function hideTwitchAdOverlays() {
             const el = overlays[i];
             const txt = ((el.textContent || '').replace(/\s+/g, ' ').trim() || '').slice(0, 240);
             if (isActivelyStrippingAds || /publicit|ad break|stick around|taking an ad|après la pub/i.test(txt)) {
-                if (el.style) el.style.setProperty('display', 'none', 'important');
+                if (el.style) {
+                    if (tnsDiagEnabled && el.style.display !== 'none') reportDiagAdUi('overlay', txt);
+                    el.style.setProperty('display', 'none', 'important');
+                }
             }
         }
         const primaryVideo =
@@ -278,6 +284,7 @@ function hideTwitchAdOverlays() {
                 (isStandaloneAdVideoSrc(src) || (isStandaloneAdVideoLabel(vid) && !!src && src.indexOf('blob:') !== 0));
             if (isAd) {
                 if (vid.dataset && vid.dataset.tnsAdHidden !== '1') {
+                    if (tnsDiagEnabled) reportDiagAdUi('video', src);
                     vid.dataset.tnsAdHidden = '1';
                     vid.dataset.tnsAdPrevMuted = vid.muted ? '1' : '0';
                     vid.dataset.tnsAdPrevDisplay = (vid.style && vid.style.display) || '';

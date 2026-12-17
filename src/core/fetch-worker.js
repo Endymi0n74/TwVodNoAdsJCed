@@ -6,7 +6,8 @@
          getAccessToken, gqlRequestWithRetry, postMessage, HasTriggeredPlayerReload,
          ReloadPlayerAfterAd, streamInfo, IsAdStrippingEnabled, AllSegmentsAreAdSegments,
          SimulatedAdsDepth, URL, Request, XMLHttpRequest, importScripts, isVodAdHost,
-         isTwitchAdProxyUrl, removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
+         isTwitchAdProxyUrl, removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist,
+         tnsDiagEnabled, recordVodDiagPlaylist, lastVodDiagAdKey, lastVodDiagAdAt */
 
 /**
  * Hook du fetch à l'intérieur du Worker Twitch.
@@ -27,7 +28,8 @@
  * 3. .m3u8 sur cloudfront et tnsVodsEnabled → remplace -unmuted par -muted (dé-mute)
  * 4. Playlists média VOD (IVS /v1/vod/..., index-dvr.m3u8) → dé-mute cloudfront puis,
  *    si tnsAdsEnabled, filterVodPlaylist() (marqueurs pubs retirés, segments pubs neutralisés) ;
- *    jamais processM3U8 (pas de reload/backup live)
+ *    jamais processM3U8 (pas de reload/backup live). Si tnsDiagEnabled, la playlist
+ *    brute et la playlist servie sont capturées (recordVodDiagPlaylist)
  * 5. .m3u8 (autres, query string tolérée) → si tnsAdsEnabled, processM3U8() (stripping pubs) ; sinon passthrough
  * 6. /channel/hls/ (hors picture-by-picture) → si tnsAdsEnabled, build des infos de stream,
  *    recherche d'un backup player sans pubs, remplacement des codecs HEVC si nécessaire
@@ -45,14 +47,31 @@ function hookWorkerFetch() {
         if (typeof Request !== 'undefined' && url instanceof Request) return url.url;
         return '';
     };
-    const isBlockedAdUrl = function (url) {
+    const isBlockedAdUrl = function (url, transport) {
         if (!tnsAdsEnabled) return false;
         const adCheckUrl = getAdCheckUrl(url);
         if (!adCheckUrl) return false;
         try {
             const parsedUrl = new URL(adCheckUrl, 'https://www.twitch.tv/');
             const host = parsedUrl.hostname.toLowerCase();
-            return isVodAdHost(host) || isTwitchAdProxyUrl(host, parsedUrl.pathname);
+            if (!isVodAdHost(host) && !isTwitchAdProxyUrl(host, parsedUrl.pathname)) {
+                return false;
+            }
+            if (tnsDiagEnabled) {
+                try {
+                    const now = Date.now();
+                    const key = (transport || 'fetch') + '|' + adCheckUrl;
+                    if (key !== lastVodDiagAdKey || now - lastVodDiagAdAt > 2000) {
+                        lastVodDiagAdKey = key;
+                        lastVodDiagAdAt = now;
+                        postMessage({
+                            key: 'VodDiagAdRequest',
+                            value: { url: adCheckUrl.slice(0, 500), time: now, transport: transport || 'fetch' }
+                        });
+                    }
+                } catch (diagErr) {}
+            }
+            return true;
         } catch (err) {
             return false;
         }
@@ -62,6 +81,7 @@ function hookWorkerFetch() {
             const processAfter = async function (response) {
                 if (response.status === 200) {
                     let m3u8Text = await response.text();
+                    const rawM3u8Text = m3u8Text;
                     if (playlistUrl.includes('cloudfront') && tnsVodsEnabled) {
                         // TwitchNoSub trick: muted VOD segments are served under '-unmuted' names,
                         // the original-audio versions exist as '-muted' — swap to unmute VODs
@@ -69,6 +89,11 @@ function hookWorkerFetch() {
                     }
                     if (tnsAdsEnabled) {
                         m3u8Text = filterVodPlaylist(m3u8Text, playlistUrl);
+                    }
+                    if (tnsDiagEnabled) {
+                        try {
+                            recordVodDiagPlaylist(playlistUrl, rawM3u8Text, m3u8Text);
+                        } catch (diagErr) {}
                     }
                     resolve(new Response(m3u8Text));
                 } else {
@@ -88,7 +113,7 @@ function hookWorkerFetch() {
         });
     };
     fetch = async function (url, options) {
-        if (isBlockedAdUrl(url)) {
+        if (isBlockedAdUrl(url, 'fetch')) {
             return Promise.reject(new TypeError('Failed to fetch'));
         }
         if (typeof url !== 'string') {
@@ -358,7 +383,7 @@ function hookWorkerFetch() {
     ) {
         const wrapXhrOpen = function (realOpen) {
             return function (method, url) {
-                if (isBlockedAdUrl(url)) {
+                if (isBlockedAdUrl(url, 'xhr')) {
                     const args = Array.prototype.slice.call(arguments);
                     args[1] = 'https://blocked-vod-ad.invalid/';
                     return realOpen.apply(this, args);
@@ -388,7 +413,7 @@ function hookWorkerFetch() {
         importScripts = function () {
             const kept = [];
             for (let i = 0; i < arguments.length; i++) {
-                if (!isBlockedAdUrl(arguments[i])) {
+                if (!isBlockedAdUrl(arguments[i], 'importScripts')) {
                     kept.push(arguments[i]);
                 }
             }

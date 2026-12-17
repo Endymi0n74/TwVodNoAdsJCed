@@ -8,7 +8,9 @@
          PlayerReloadMinimalRequestsTime, PlayerReloadMinimalRequestsPlayerIndex,
          ForceAccessTokenPlayerType, FallbackPlayerType, BackupPlayerTypes,
          stats, saveStats, refreshStatsPanel, isVodAdHost, isTwitchAdProxyUrl,
-         removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, filterVodPlaylist */
+         removeAdSlotMarkers, isM3u8Url, isVodMediaPlaylistUrl, scanVodPlaylist, filterVodPlaylist, tnsDiagEnabled,
+         handleVodDiagWorkerMessage, trimDiagText, isVodAdTitle, isVodAdUri, isVodAdDaterangeLine,
+         collectVodPlaylistAdInfo, recordVodDiagPlaylist */
 
 /**
  * Sélecteurs de chaînes à détecter dans le source d'un Worker pour identifier les conflits.
@@ -222,7 +224,14 @@ function hookWindowWorker() {
                 ${removeAdSlotMarkers.toString()}
                 ${isM3u8Url.toString()}
                 ${isVodMediaPlaylistUrl.toString()}
+                ${isVodAdDaterangeLine.toString()}
+                ${isVodAdTitle.toString()}
+                ${isVodAdUri.toString()}
+                ${scanVodPlaylist.toString()}
                 ${filterVodPlaylist.toString()}
+                ${trimDiagText.toString()}
+                ${collectVodPlaylistAdInfo.toString()}
+                ${recordVodDiagPlaylist.toString()}
                 ${hookWorkerFetch.toString()}
                 ${declareOptions.toString()}
                 ${getAccessToken.toString()}
@@ -244,6 +253,13 @@ function hookWindowWorker() {
                 ClientSession = ${ClientSession ? "'" + ClientSession + "'" : null};
                 let tnsAdsEnabled = ${tnsAdsEnabled};
                 let tnsVodsEnabled = ${tnsVodsEnabled};
+                let tnsDiagEnabled = ${tnsDiagEnabled};
+                let lastVodDiagCapture = null;
+                let lastAdVodDiagCapture = null;
+                let lastVodDiagSentKey = '';
+                let lastVodDiagSentAt = 0;
+                let lastVodDiagAdKey = '';
+                let lastVodDiagAdAt = 0;
                 self.addEventListener('message', function(e) {
                     if (e.data.key == 'UpdateClientVersion') {
                         ClientVersion = e.data.value;
@@ -286,6 +302,21 @@ function hookWindowWorker() {
                     } else if (e.data.key == 'AllSegmentsAreAdSegments') {
                         AllSegmentsAreAdSegments = !AllSegmentsAreAdSegments;
                         console.log('AllSegmentsAreAdSegments: ' + AllSegmentsAreAdSegments);
+                    } else if (e.data.key == 'UpdateDiagMode') {
+                        tnsDiagEnabled = !!e.data.value;
+                        if (!tnsDiagEnabled) {
+                            lastVodDiagCapture = null;
+                            lastAdVodDiagCapture = null;
+                            lastVodDiagSentKey = '';
+                        }
+                        postMessage({ key: 'DiagModeAck', value: tnsDiagEnabled });
+                    } else if (e.data.key == 'RequestDiagSnapshot') {
+                        if (tnsDiagEnabled) {
+                            postMessage({
+                                key: 'VodDiagSnapshot',
+                                value: { latest: lastVodDiagCapture, lastAd: lastAdVodDiagCapture }
+                            });
+                        }
                     }
                 });
                 hookWorkerFetch();
@@ -321,6 +352,14 @@ function hookWindowWorker() {
                     doTwitchPlayerTask(true, false);
                 } else if (e.data.key == 'ReloadPlayer') {
                     doTwitchPlayerTask(false, true);
+                } else if (
+                    e.data.key == 'VodDiagPlaylist' ||
+                    e.data.key == 'VodDiagAdRequest' ||
+                    e.data.key == 'VodDiagSnapshot'
+                ) {
+                    try {
+                        handleVodDiagWorkerMessage(e.data);
+                    } catch (diagErr) {}
                 }
             });
             this.addEventListener('message', async (event) => {

@@ -1,7 +1,7 @@
 /* globals window, document, URL, Request, XMLHttpRequest, MutationObserver, console, GQLDeviceID, ClientID,
          AuthorizationHeader, ClientIntegrityHeader, ClientVersion, ClientSession,
          tnsAdsEnabled, ForceAccessTokenPlayerType, postTwitchWorkerMessage, realFetch,
-         twitchWorkers, stats, saveStats, refreshStatsPanel */
+         twitchWorkers, stats, saveStats, refreshStatsPanel, tnsDiagEnabled, recordDiagAdRequest */
 
 /**
  * Stocke la référence au fetch d'origine avant écrasement par le hook.
@@ -93,6 +93,11 @@ function shouldBlockVodAdRequest(url, transport, count) {
         return false;
     }
     if (count === false) return true;
+    if (tnsDiagEnabled) {
+        try {
+            recordDiagAdRequest(raw, transport);
+        } catch (diagErr) {}
+    }
     const isVodPage =
         /^\/(videos\/\d+|[^/]+\/v\/\d+)/.test(loc.pathname) ||
         (loc.hostname === 'player.twitch.tv' && /[?&]video=v?\d+/.test(loc.search));

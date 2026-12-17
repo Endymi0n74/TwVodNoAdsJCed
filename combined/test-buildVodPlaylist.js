@@ -357,6 +357,15 @@ function buildBlob(initialFlags) {
         const GQL_BASE_DELAY = 1000;
         let tnsAdsEnabled = ${initialFlags.ads};
         let tnsVodsEnabled = ${initialFlags.vods};
+        let tnsDiagEnabled = ${!!initialFlags.diag};
+        let lastVodDiagCapture = null;
+        let lastAdVodDiagCapture = null;
+        let lastVodDiagSentKey = '';
+        let lastVodDiagSentAt = 0;
+        let lastVodDiagAdKey = '';
+        let lastVodDiagAdAt = 0;
+        const diagMessages = [];
+        const postMessage = function (msg) { diagMessages.push(msg); };
         let processM3U8Calls = 0;
         function buildVodPlaylist() { return Promise.resolve(new Response('BY-PASSED-PLAYLIST', { status: 200 })); }
         async function processM3U8(url, text) {
@@ -369,7 +378,14 @@ function buildBlob(initialFlags) {
         ${extractHook('removeAdSlotMarkers')}
         ${extractHook('isM3u8Url')}
         ${extractHook('isVodMediaPlaylistUrl')}
+        ${extractHook('isVodAdDaterangeLine')}
+        ${extractHook('isVodAdTitle')}
+        ${extractHook('isVodAdUri')}
+        ${extractHook('scanVodPlaylist')}
         ${extractHook('filterVodPlaylist')}
+        ${extractHook('trimDiagText')}
+        ${extractHook('collectVodPlaylistAdInfo')}
+        ${extractHook('recordVodDiagPlaylist')}
         ${extractHook()}
         return {
             hookWorkerFetch,
@@ -379,7 +395,19 @@ function buildBlob(initialFlags) {
             },
             getFlags: function() { return { ads: tnsAdsEnabled, vods: tnsVodsEnabled }; },
             getProcessM3U8Calls: function() { return processM3U8Calls; },
-            AdSegmentCache: AdSegmentCache
+            AdSegmentCache: AdSegmentCache,
+            setDiagEnabled: function(v) {
+                tnsDiagEnabled = !!v;
+                if (!tnsDiagEnabled) {
+                    lastVodDiagCapture = null;
+                    lastAdVodDiagCapture = null;
+                    lastVodDiagSentKey = '';
+                }
+            },
+            getDiagState: function() {
+                return { lastVodDiagCapture: lastVodDiagCapture, lastAdVodDiagCapture: lastAdVodDiagCapture };
+            },
+            getDiagMessages: function() { return diagMessages; }
         };
     `;
     return new Function(scope)();
@@ -682,6 +710,79 @@ async function testGates() {
         importedScripts.length === 1 && importedScripts[0][0] === 'https://edge.ads.twitch.tv/ads.js',
         'worker importScripts : pub non filtrée quand blocage pubs OFF'
     );
+
+    console.log('  mode diagnostic VOD : capture playlist brute/filtrée + marqueurs + requêtes pub');
+    blob.updateFlags({ adsEnabled: true, vodsEnabled: true });
+    blob.getDiagMessages().length = 0;
+    blob.setDiagEnabled(true);
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/ssai', {});
+    const diagSsaiTxt = await r.text();
+    const diagPlaylistMsgs = blob.getDiagMessages().filter((m) => m.key === 'VodDiagPlaylist');
+    assert(!!diagPlaylistMsgs.length, 'diag : message VodDiagPlaylist envoyé pour une playlist avec marqueurs');
+    const diagCap = diagPlaylistMsgs[0] ? diagPlaylistMsgs[0].value : {};
+    assert(
+        diagCap.rawText && diagCap.rawText.includes('twitch-stitched-ad') && diagCap.rawText.includes('Amazon|123'),
+        'diag : playlist brute Twitch capturée avec ses marqueurs pub'
+    );
+    assert(
+        diagCap.servedText && !diagCap.servedText.includes('twitch-stitched-ad') && !diagCap.servedText.includes('#EXT-X-TWITCH-PREFETCH'),
+        'diag : playlist servie (filtrée) capturée séparément'
+    );
+    assert(
+        !diagSsaiTxt.includes('twitch-stitched-ad') && diagCap.servedText === diagSsaiTxt,
+        'diag : playlist servie identique à la réponse du worker'
+    );
+    assert(
+        diagCap.info && diagCap.info.hasAds === true && diagCap.info.markerCounts.adSegments >= 1 && diagCap.info.markerCounts.daterangeAds >= 1 && diagCap.info.adSegments.length >= 1,
+        'diag : analyse marqueurs DATERANGE + segments pub jointe à la capture'
+    );
+    assert(
+        diagCap.url === 'https://euw32.playlist.ttvnw.net/v1/vod/ssai' && diagCap.rawLength === diagCap.rawText.length && diagCap.adsEnabled === true,
+        'diag : URL, taille et flags de la capture renseignés'
+    );
+    assert(
+        blob.getDiagState().lastVodDiagCapture && blob.getDiagState().lastAdVodDiagCapture && blob.getDiagState().lastAdVodDiagCapture.url.includes('/v1/vod/ssai'),
+        'diag : captures mémorisées pour le snapshot (dernière + dernière avec pub)'
+    );
+    const diagMsgsBeforeReplay = blob.getDiagMessages().length;
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/clean', {});
+    await r.text();
+    assert(
+        blob.getDiagMessages().filter((m) => m.key === 'VodDiagPlaylist').length === diagPlaylistMsgs.length,
+        'diag : playlist propre → aucun message VodDiagPlaylist'
+    );
+    assert(
+        blob.getDiagState().lastVodDiagCapture && blob.getDiagState().lastVodDiagCapture.url.includes('/v1/vod/clean') && blob.getDiagState().lastVodDiagCapture.info.hasAds === false && blob.getDiagState().lastAdVodDiagCapture.url.includes('/v1/vod/ssai'),
+        'diag : playlist propre mémorisée comme dernière, dernière pub conservée'
+    );
+    assert(blob.getDiagMessages().length >= diagMsgsBeforeReplay, 'diag : messages cohérents après playlist propre');
+    let diagAdErr = null;
+    try {
+        await hookedFetch('https://edge.ads.twitch.tv/ads?bp=midroll', {});
+    } catch (e) {
+        diagAdErr = e;
+    }
+    assert(diagAdErr instanceof TypeError, 'diag : requête pub worker toujours bloquée');
+    const diagAdMsgs = blob.getDiagMessages().filter((m) => m.key === 'VodDiagAdRequest');
+    assert(
+        diagAdMsgs.length === 1 && diagAdMsgs[0].value.url === 'https://edge.ads.twitch.tv/ads?bp=midroll' && diagAdMsgs[0].value.transport === 'fetch',
+        'diag : requête pub bloquée (fetch worker) signalée une fois'
+    );
+    globalThis.fetch('https://edge.ads.twitch.tv/ads?bp=midroll', {}).catch(() => {});
+    assert(
+        blob.getDiagMessages().filter((m) => m.key === 'VodDiagAdRequest').length === 1,
+        'diag : requête pub identique dédupliquée (2 s)'
+    );
+    const diagXhr = new XMLHttpRequest();
+    diagXhr.open('GET', 'https://edge.ads.twitch.tv/ads?bp=preroll');
+    const diagXhrMsgs = blob.getDiagMessages().filter((m) => m.key === 'VodDiagAdRequest' && m.value.transport === 'xhr');
+    assert(diagXhrMsgs.length === 1 && diagXhrMsgs[0].value.url.includes('bp=preroll'), 'diag : requête pub XHR worker signalée');
+    blob.setDiagEnabled(false);
+    const diagMsgsCountOff = blob.getDiagMessages().length;
+    r = await hookedFetch('https://euw32.playlist.ttvnw.net/v1/vod/ssai', {});
+    await r.text();
+    assert(blob.getDiagMessages().length === diagMsgsCountOff, 'diag OFF : aucune nouvelle capture' );
+    assert(blob.getDiagState().lastVodDiagCapture === null && blob.getDiagState().lastAdVodDiagCapture === null, 'diag OFF : captures worker effacées');
     delete globalThis.XMLHttpRequest;
     delete globalThis.importScripts;
 }

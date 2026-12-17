@@ -1,5 +1,5 @@
-/* globals document, console, tnsAdsEnabled, tnsVodsEnabled, stats, toggleEnabled,
-         applyFeatureFlag, isEnabled */
+/* globals document, console, tnsAdsEnabled, tnsVodsEnabled, tnsDiagEnabled, stats, toggleEnabled,
+         applyFeatureFlag, setDiagMode, isEnabled */
 
 /**
  * Injecte le style CSS des boutons header et du panneau stats.
@@ -103,6 +103,12 @@ function toggleStatsPanel() {
         tnsVodsEnabled +
         '"><span>🎬 VODs sub-only</span><span class="tns-p-pill' +
         (tnsVodsEnabled ? ' on' : ' off') +
+        '"></span></div>' +
+        '<div class="tns-p-sep"></div>' +
+        '<div class="tns-p-row" data-diag="1" data-on="' +
+        tnsDiagEnabled +
+        '" title="Capture les playlists VOD, marqueurs pub et UI pub (rapport : tnsDiag.copy())"><span>🩺 Diagnostic VOD</span><span class="tns-p-pill' +
+        (tnsDiagEnabled ? ' on' : ' off') +
         '"></span></div>';
     panel.addEventListener('click', function (e) {
         const row = e.target.closest ? e.target.closest('.tns-p-row') : null;
@@ -111,8 +117,12 @@ function toggleStatsPanel() {
         }
         const flag = row.getAttribute('data-flag');
         const next = row.getAttribute('data-on') !== 'true';
-        localStorage.setItem(flag, next ? 'true' : 'false');
-        applyFeatureFlag(flag, next);
+        if (row.getAttribute('data-diag') === '1') {
+            setDiagMode(next);
+        } else {
+            localStorage.setItem(flag, next ? 'true' : 'false');
+            applyFeatureFlag(flag, next);
+        }
         row.setAttribute('data-on', next);
         const pill = row.querySelector('.tns-p-pill');
         if (pill) {

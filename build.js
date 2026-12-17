@@ -55,6 +55,7 @@ const MODULES = [
     'core/player.js',
     'core/fetch-hook.js',
     'core/storage.js',
+    'core/diag.js',
     'ui.js',
     'main.js'
 ];
